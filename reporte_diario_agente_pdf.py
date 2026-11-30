@@ -20,7 +20,10 @@ from reportlab.lib.utils import ImageReader
 
 from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres
 from catalogo_oficial_mer import DIRECTORIO_AGENTES_MER
-from ofertas_mer import obtener_mapa_precios_ofertas
+from ofertas_mer import (
+    obtener_mapa_precios_ofertas,
+    obtener_mapa_asociaciones_ofertas,
+)
 
 MESES_CORTO_ES = {
     1: "Ene",
@@ -64,8 +67,8 @@ def _limpiar_str(val):
     return s
 
 
-def _variantes_nodo(codigo):
-    """Genera variantes normalizadas de un nodo/punto para facilitar el cruce con ofertas."""
+def _variantes_nodo_estricto(codigo):
+    """Variantes normalizadas de un nodo/punto sin promediar distintos nodos."""
     c = _limpiar_str(codigo).upper()
     if not c:
         return []
@@ -73,18 +76,29 @@ def _variantes_nodo(codigo):
     sin_sep = re.sub(r"[^A-Z0-9]", "", c)
     if sin_sep and sin_sep not in variantes:
         variantes.append(sin_sep)
-    con_guion_bajo = re.sub(r"[^A-Z0-9]+", "_", c).strip("_")
-    if con_guion_bajo and con_guion_bajo not in variantes:
-        variantes.append(con_guion_bajo)
-    if "_" in c:
-        partes = [p for p in c.split("_") if p]
-        if partes and partes[-1] not in variantes:
-            variantes.append(partes[-1])
-        if len(partes) >= 2:
-            cola = "_".join(partes[1:])
-            if cola not in variantes:
-                variantes.append(cola)
+    con_guion = re.sub(r"[^A-Z0-9]+", "_", c).strip("_")
+    if con_guion and con_guion not in variantes:
+        variantes.append(con_guion)
     return variantes
+
+
+def _resolver_nodo_objetivo(item, mapa_asociaciones):
+    """Resuelve el nodo de oferta asociado a un contrato."""
+    tipo = _limpiar_str(item.get("tipo")).lower()
+    cp = _limpiar_str(item.get("contraparte")).upper()
+    pto = _limpiar_str(item.get("punto")).upper()
+
+    candidatos = [
+        f"{tipo}|{cp}|{pto}".upper(),
+        f"{cp}|{pto}".upper(),
+        pto,
+        cp,
+    ]
+    if isinstance(mapa_asociaciones, dict):
+        for k in candidatos:
+            if k and k in mapa_asociaciones and mapa_asociaciones[k]:
+                return _limpiar_str(mapa_asociaciones[k]).upper()
+    return pto
 
 
 def _asegurar_columnas_diario(conn):
@@ -164,14 +178,10 @@ def _obtener_mapa_agentes(conn):
     return mapa
 
 
-def _indexar_ofertas(por_fh_raw, por_h_raw):
-    """Expande los diccionarios de ofertas y construye promedios horarios generales de respaldo."""
+def _indexar_ofertas_por_nodo(por_fh_raw, por_h_raw):
+    """Indexa ofertas por variante de nodo sin calcular promedios entre nodos distintos."""
     por_fh = {}
     por_h = {}
-    agrup_n = {}
-    agrup_fh_global = {}
-    agrup_h_global = {}
-    agrup_global = []
     nodos_detectados = set()
 
     if isinstance(por_fh_raw, dict):
@@ -187,19 +197,11 @@ def _indexar_ofertas(por_fh_raw, por_h_raw):
             h_clean = _limpiar_str(h_str)
             if len(h_clean) == 2 and h_clean.isdigit():
                 h_clean = f"{h_clean}:00"
-
-            if f_clean and h_clean:
-                agrup_fh_global.setdefault((f_clean, h_clean), []).append(val)
-            if h_clean:
-                agrup_h_global.setdefault(h_clean, []).append(val)
-            agrup_global.append(val)
-
-            for var in _variantes_nodo(nodo_u):
+            for var in _variantes_nodo_estricto(nodo_u):
                 if f_clean and h_clean:
                     por_fh[(var, f_clean, h_clean)] = val
-                if h_clean:
+                if h_clean and (var, h_clean) not in por_h:
                     por_h[(var, h_clean)] = val
-                agrup_n.setdefault(var, []).append(val)
 
     if isinstance(por_h_raw, dict):
         for (nodo, h_str), pr in por_h_raw.items():
@@ -213,30 +215,11 @@ def _indexar_ofertas(por_fh_raw, por_h_raw):
             h_clean = _limpiar_str(h_str)
             if len(h_clean) == 2 and h_clean.isdigit():
                 h_clean = f"{h_clean}:00"
-
-            if h_clean:
-                agrup_h_global.setdefault(h_clean, []).append(val)
-            agrup_global.append(val)
-
-            for var in _variantes_nodo(nodo_u):
+            for var in _variantes_nodo_estricto(nodo_u):
                 if h_clean and (var, h_clean) not in por_h:
                     por_h[(var, h_clean)] = val
-                agrup_n.setdefault(var, []).append(val)
 
-    por_n = {n: (sum(vals) / len(vals)) for n, vals in agrup_n.items() if vals}
-    global_fh = {k: (sum(v) / len(v)) for k, v in agrup_fh_global.items() if v}
-    global_h = {k: (sum(v) / len(v)) for k, v in agrup_h_global.items() if v}
-    global_prom = (sum(agrup_global) / len(agrup_global)) if agrup_global else 0.0
-
-    return {
-        "por_fh": por_fh,
-        "por_h": por_h,
-        "por_n": por_n,
-        "global_fh": global_fh,
-        "global_h": global_h,
-        "global_prom": global_prom,
-        "nodos": sorted(nodos_detectados),
-    }
+    return {"por_fh": por_fh, "por_h": por_h, "nodos": sorted(nodos_detectados)}
 
 
 def _obtener_mapa_precios_ofertas_diario(conn, fecha_str):
@@ -254,50 +237,45 @@ def _obtener_mapa_precios_ofertas_diario(conn, fecha_str):
             pass
         por_fh_raw, por_h_raw = {}, {}
 
-    return _indexar_ofertas(por_fh_raw, por_h_raw)
+    return _indexar_ofertas_por_nodo(por_fh_raw, por_h_raw)
 
 
-def _resolver_precio_item(item, hora_str, fecha_str, precios_contratos, mapa_ofertas_bd):
+def _resolver_precio_item(item, hora_str, fecha_str, precios_contratos, mapa_ofertas_bd, mapa_asociaciones):
     """
-    Resuelve el precio en US$/MWh para un contrato en una hora dada (ej. '00:00'..'23:00').
+    Resuelve el precio en US$/MWh para un contrato en una hora dada usando el nodo asociado.
     """
     h_raw = str(hora_str or "00").replace(":00", "").strip().zfill(2)[:2]
     h_full = f"{h_raw}:00"
     tipo = _limpiar_str(item.get("tipo")).lower()
     cp = _limpiar_str(item.get("contraparte")).upper()
     pto = _limpiar_str(item.get("punto")).upper()
-    vars_pto = _variantes_nodo(pto) or ([pto] if pto else [])
+    nodo_obj = _resolver_nodo_objetivo(item, mapa_asociaciones)
+    vars_nodo = _variantes_nodo_estricto(nodo_obj)
 
     # 1. Precio explícito por hora dentro del item si existe
     precios_hora_item = item.get("precios_hora")
     if isinstance(precios_hora_item, dict):
         for k_h in (h_full, h_raw):
             if k_h in precios_hora_item and precios_hora_item[k_h] is not None:
-                val = float(precios_hora_item[k_h] or 0.0)
-                if val > 0.0:
-                    return val
+                return float(precios_hora_item[k_h] or 0.0)
 
     # 2. Mapa externo pasado a construir_datos_diarios_agente
     if isinstance(precios_contratos, dict):
-        if "por_fh" in precios_contratos or "por_h" in precios_contratos or "por_n" in precios_contratos:
+        if "por_fh" in precios_contratos or "por_h" in precios_contratos:
             p_fh = precios_contratos.get("por_fh") or {}
             p_h = precios_contratos.get("por_h") or {}
-            p_n = precios_contratos.get("por_n") or {}
-            for v in vars_pto:
+            for v in vars_nodo:
                 if fecha_str and (v, fecha_str, h_full) in p_fh:
                     return float(p_fh[(v, fecha_str, h_full)] or 0.0)
                 if fecha_str and (v, fecha_str, h_raw) in p_fh:
                     return float(p_fh[(v, fecha_str, h_raw)] or 0.0)
-            for v in vars_pto:
+            for v in vars_nodo:
                 if (v, h_full) in p_h:
                     return float(p_h[(v, h_full)] or 0.0)
                 if (v, h_raw) in p_h:
                     return float(p_h[(v, h_raw)] or 0.0)
-            for v in vars_pto:
-                if v in p_n:
-                    return float(p_n[v] or 0.0)
         else:
-            for v in vars_pto:
+            for v in vars_nodo + ([pto] if pto and pto not in vars_nodo else []):
                 for clave in (
                     (tipo, cp, v, h_raw),
                     (tipo, v, h_raw),
@@ -313,38 +291,20 @@ def _resolver_precio_item(item, hora_str, fecha_str, precios_contratos, mapa_ofe
                     if clave in precios_contratos and precios_contratos[clave] is not None:
                         return float(precios_contratos[clave] or 0.0)
 
-    # 3. Ofertas cargadas en BD (dim_precios_ofertas_horarios)
-    if isinstance(mapa_ofertas_bd, dict):
+    # 3. Ofertas cargadas en BD (dim_precios_ofertas_horarios) por nodo asociado
+    if isinstance(mapa_ofertas_bd, dict) and vars_nodo:
         p_fh = mapa_ofertas_bd.get("por_fh") or {}
         p_h = mapa_ofertas_bd.get("por_h") or {}
-        p_n = mapa_ofertas_bd.get("por_n") or {}
-        g_fh = mapa_ofertas_bd.get("global_fh") or {}
-        g_h = mapa_ofertas_bd.get("global_h") or {}
-        g_prom = float(mapa_ofertas_bd.get("global_prom") or 0.0)
-
-        for v in vars_pto:
+        for v in vars_nodo:
             if fecha_str and (v, fecha_str, h_full) in p_fh:
                 return float(p_fh[(v, fecha_str, h_full)] or 0.0)
             if fecha_str and (v, fecha_str, h_raw) in p_fh:
                 return float(p_fh[(v, fecha_str, h_raw)] or 0.0)
-        for v in vars_pto:
+        for v in vars_nodo:
             if (v, h_full) in p_h:
                 return float(p_h[(v, h_full)] or 0.0)
             if (v, h_raw) in p_h:
                 return float(p_h[(v, h_raw)] or 0.0)
-        for v in vars_pto:
-            if v in p_n:
-                return float(p_n[v] or 0.0)
-
-        # Respaldo con las ofertas cargadas en BD cuando el código del punto no coincide con el nombre del archivo de oferta
-        if fecha_str and (fecha_str, h_full) in g_fh:
-            return float(g_fh[(fecha_str, h_full)] or 0.0)
-        if h_full in g_h:
-            return float(g_h[h_full] or 0.0)
-        if h_raw in g_h:
-            return float(g_h[h_raw] or 0.0)
-        if g_prom > 0.0:
-            return g_prom
 
     if item.get("precio_usd_mwh") is not None:
         return float(item.get("precio_usd_mwh") or 0.0)
@@ -396,6 +356,7 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
     ag_cod = _limpiar_str(codigo_agente).upper()
     mapa_ag = _obtener_mapa_agentes(conn)
     mapa_ofertas_bd = _obtener_mapa_precios_ofertas_diario(conn, fecha_str)
+    mapa_asociaciones = obtener_mapa_asociaciones_ofertas(conn)
     nombre_agente = mapa_ag.get(ag_cod) or ag_cod
     es_enee = "ENEE" in ag_cod
 
@@ -511,6 +472,8 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
                 op_venta_monto[hora] += monto
 
     for item in contratos_map.values():
+        nodo_asoc = _resolver_nodo_objetivo(item, mapa_asociaciones)
+        item["nodo_oferta"] = nodo_asoc
         for h in horas:
             mwh_h = float(item["valores"].get(h, 0.0) or 0.0)
             pr_h = _resolver_precio_item(
@@ -519,6 +482,7 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
                 fecha_str=fecha_str,
                 precios_contratos=precios_contratos,
                 mapa_ofertas_bd=mapa_ofertas_bd,
+                mapa_asociaciones=mapa_asociaciones,
             )
             item["precios"][h] = pr_h
             item["montos"][h] = mwh_h * pr_h
