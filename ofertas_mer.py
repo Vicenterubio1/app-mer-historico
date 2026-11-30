@@ -5,13 +5,12 @@ import pandas as pd
 
 from db_mer import ejecutar_sql, ejecutar_consulta_df, es_postgres
 
-# Mapeo opcional por defecto: la clave puede ser "PUNTO" (ej. "3_3183_012"),
-# "CONTRAPARTE|PUNTO" (ej. "6GPANAM|3_3183_012"), "TIPO|CONTRAPARTE|PUNTO"
-# o "CONTRAPARTE" (ej. "6GPANAM").
+# Mapeo por defecto entre punto de medida / contrato y el nodo guardado en las ofertas.
 MAPEO_NODO_OFERTA_DEFAULT = {
-    # Ejemplo:
-    # "3_3183_012": "PNM",
-    # "3_3310_006": "PNM",
+    "3_3183_012": "COPAN",
+    "6GPANAM|3_3183_012": "COPAN",
+    "3_3310_006": "PRADOS",
+    "6GPANAM|3_3310_006": "PRADOS",
 }
 
 
