@@ -76,6 +76,18 @@ def _limpiar_str(val):
     return s
 
 
+def _normalizar_hora_hh00(val):
+    s = _limpiar_str(val)
+    if not s:
+        return ""
+    m = re.match(r"^(\d{1,2})(?::(\d{1,2}))?(?::(\d{1,2}))?$", s)
+    if m:
+        h = int(m.group(1))
+        if 0 <= h <= 23:
+            return f"{h:02d}:00"
+    return ""
+
+
 def _variantes_nodo_estricto(codigo):
     """Variantes normalizadas (sin tildes) de un nodo/punto sin promediar distintos nodos."""
     c = _sin_tildes(_limpiar_str(codigo)).upper()
@@ -144,7 +156,7 @@ def _asegurar_columnas_diario(conn):
             )
             cols_tcp = {r[0].lower() for r in cur.fetchall()}
             if "punto_medida" not in cols_tcp:
-                ejecutar_sql(cur, "ALTER TABLE fact_contratos_tcp ADD COLUMN punto_medida TEXT DEFAULT ''")
+                ejecutar_sql(cur, "ALTER TABLE mer.fact_contratos_tcp ADD COLUMN punto_medida TEXT DEFAULT ''")
 
             cur.execute(
                 """
@@ -156,7 +168,7 @@ def _asegurar_columnas_diario(conn):
             )
             cols_top = {r[0].lower() for r in cur.fetchall()}
             if "precio_exante" not in cols_top:
-                ejecutar_sql(cur, "ALTER TABLE fact_oportunidad_top ADD COLUMN precio_exante REAL DEFAULT 0.0")
+                ejecutar_sql(cur, "ALTER TABLE mer.fact_oportunidad_top ADD COLUMN precio_exante REAL DEFAULT 0.0")
         else:
             cur.execute("PRAGMA table_info(fact_contratos_tcp)")
             cols_tcp = {str(r[1]).lower() for r in cur.fetchall()}
@@ -184,8 +196,9 @@ def _obtener_mapa_agentes(conn):
         for cod, (nom, _) in DIRECTORIO_AGENTES_MER.items()
     }
     try:
+        tbl_ag = "mer.dim_catalogo_agentes" if es_postgres(conn) else "dim_catalogo_agentes"
         df_ag = ejecutar_consulta_df(
-            "SELECT codigo_agente, nombre_agente FROM dim_catalogo_agentes",
+            f"SELECT codigo_agente, nombre_agente FROM {tbl_ag}",
             conn,
         )
         for _, r in df_ag.iterrows():
@@ -217,14 +230,17 @@ def _indexar_ofertas_por_nodo(por_fh_raw, por_h_raw):
             if nodo_u:
                 nodos_detectados.add(nodo_u)
             f_clean = _limpiar_str(f_op)[:10]
-            h_clean = _limpiar_str(h_str)
-            if len(h_clean) == 2 and h_clean.isdigit():
-                h_clean = f"{h_clean}:00"
+            h_clean = _normalizar_hora_hh00(h_str)
+            h_raw = h_clean[:2] if h_clean else ""
             for var in _variantes_nodo_estricto(nodo_u):
                 if f_clean and h_clean:
                     por_fh[(var, f_clean, h_clean)] = val
+                    if h_raw:
+                        por_fh[(var, f_clean, h_raw)] = val
                 if h_clean and (var, h_clean) not in por_h:
                     por_h[(var, h_clean)] = val
+                    if h_raw:
+                        por_h[(var, h_raw)] = val
 
     if isinstance(por_h_raw, dict):
         for (nodo, h_str), pr in por_h_raw.items():
@@ -235,24 +251,23 @@ def _indexar_ofertas_por_nodo(por_fh_raw, por_h_raw):
             nodo_u = _sin_tildes(_limpiar_str(nodo)).upper()
             if nodo_u:
                 nodos_detectados.add(nodo_u)
-            h_clean = _limpiar_str(h_str)
-            if len(h_clean) == 2 and h_clean.isdigit():
-                h_clean = f"{h_clean}:00"
+            h_clean = _normalizar_hora_hh00(h_str)
+            h_raw = h_clean[:2] if h_clean else ""
             for var in _variantes_nodo_estricto(nodo_u):
                 if h_clean and (var, h_clean) not in por_h:
                     por_h[(var, h_clean)] = val
+                    if h_raw:
+                        por_h[(var, h_raw)] = val
 
     return {"por_fh": por_fh, "por_h": por_h, "nodos": sorted(nodos_detectados)}
 
 
 def _obtener_mapa_precios_ofertas_diario(conn, fecha_str):
-    """Consulta dim_precios_ofertas_horarios mediante obtener_mapa_precios_ofertas."""
+    """Consulta dim_precios_ofertas_horarios para la fecha operativa solicitada."""
     try:
         por_fh_raw, por_h_raw = obtener_mapa_precios_ofertas(
             conn, fecha_inicio=fecha_str, fecha_fin=fecha_str
         )
-        if not por_fh_raw and not por_h_raw:
-            por_fh_raw, por_h_raw = obtener_mapa_precios_ofertas(conn)
     except Exception:
         try:
             conn.rollback()
@@ -267,8 +282,8 @@ def _resolver_precio_item(item, hora_str, fecha_str, precios_contratos, mapa_ofe
     """
     Resuelve el precio horario exacto en US$/MWh para un contrato en una hora dada.
     """
-    h_raw = str(hora_str or "00").replace(":00", "").strip().zfill(2)[:2]
-    h_full = f"{h_raw}:00"
+    h_full = _normalizar_hora_hh00(hora_str) or "00:00"
+    h_raw = h_full[:2]
     tipo = _sin_tildes(_limpiar_str(item.get("tipo"))).lower()
     cp = _sin_tildes(_limpiar_str(item.get("contraparte"))).upper()
     pto = _sin_tildes(_limpiar_str(item.get("punto"))).upper()
@@ -277,14 +292,29 @@ def _resolver_precio_item(item, hora_str, fecha_str, precios_contratos, mapa_ofe
     nodos_bd = mapa_ofertas_bd.get("nodos", []) if isinstance(mapa_ofertas_bd, dict) else []
     vars_nodo = _candidatos_nodo_con_alias(nodo_obj, nodos_disponibles=nodos_bd)
 
-    # 1. Precio explícito por hora dentro del item si existe
+    # 1. Ofertas cargadas en BD (dim_precios_ofertas_horarios) por nodo y fecha/hora exactas
+    if isinstance(mapa_ofertas_bd, dict) and vars_nodo:
+        p_fh = mapa_ofertas_bd.get("por_fh") or {}
+        p_h = mapa_ofertas_bd.get("por_h") or {}
+        for v in vars_nodo:
+            if fecha_str and (v, fecha_str, h_full) in p_fh:
+                return float(p_fh[(v, fecha_str, h_full)] or 0.0)
+            if fecha_str and (v, fecha_str, h_raw) in p_fh:
+                return float(p_fh[(v, fecha_str, h_raw)] or 0.0)
+        for v in vars_nodo:
+            if (v, h_full) in p_h:
+                return float(p_h[(v, h_full)] or 0.0)
+            if (v, h_raw) in p_h:
+                return float(p_h[(v, h_raw)] or 0.0)
+
+    # 2. Precio explícito por hora dentro del item si existe
     precios_hora_item = item.get("precios_hora")
     if isinstance(precios_hora_item, dict):
         for k_h in (h_full, h_raw):
             if k_h in precios_hora_item and precios_hora_item[k_h] is not None:
                 return float(precios_hora_item[k_h] or 0.0)
 
-    # 2. Mapa externo pasado a construir_datos_diarios_agente
+    # 3. Mapa externo pasado a construir_datos_diarios_agente (solo claves horarias)
     if isinstance(precios_contratos, dict):
         if "por_fh" in precios_contratos or "por_h" in precios_contratos:
             p_fh = precios_contratos.get("por_fh") or {}
@@ -308,28 +338,9 @@ def _resolver_precio_item(item, hora_str, fecha_str, precios_contratos, mapa_ofe
                     (tipo, cp, v, h_full),
                     (tipo, v, h_full),
                     (v, h_full),
-                    (tipo, cp, v),
-                    (tipo, v),
-                    (cp, v),
-                    (v,),
                 ):
                     if clave in precios_contratos and precios_contratos[clave] is not None:
                         return float(precios_contratos[clave] or 0.0)
-
-    # 3. Ofertas cargadas en BD (dim_precios_ofertas_horarios) por nodo y fecha/hora exactas
-    if isinstance(mapa_ofertas_bd, dict) and vars_nodo:
-        p_fh = mapa_ofertas_bd.get("por_fh") or {}
-        p_h = mapa_ofertas_bd.get("por_h") or {}
-        for v in vars_nodo:
-            if fecha_str and (v, fecha_str, h_full) in p_fh:
-                return float(p_fh[(v, fecha_str, h_full)] or 0.0)
-            if fecha_str and (v, fecha_str, h_raw) in p_fh:
-                return float(p_fh[(v, fecha_str, h_raw)] or 0.0)
-        for v in vars_nodo:
-            if (v, h_full) in p_h:
-                return float(p_h[(v, h_full)] or 0.0)
-            if (v, h_raw) in p_h:
-                return float(p_h[(v, h_raw)] or 0.0)
 
     return 0.0
 
@@ -385,23 +396,56 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
     horas = [f"{h:02d}:00" for h in range(24)]
 
     try:
-        df_tcp = ejecutar_consulta_df(
+        if es_postgres(conn):
+            sql_tcp = """
+                SELECT TO_CHAR(fecha_hora::timestamp, 'HH24') AS hora_str,
+                       LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
+                       UPPER(TRIM(COALESCE(agente_contraparte, ''))) AS contraparte,
+                       TRIM(COALESCE(punto_medida, '')) AS punto,
+                       UPPER(TRIM(COALESCE(tipo_contrato, ''))) AS tipo_contrato,
+                       LOWER(TRIM(COALESCE(tipo_oferta, ''))) AS tipo_oferta,
+                       COALESCE(mw_predespachados, 0.0) AS mwh
+                FROM mer.fact_contratos_tcp
+                WHERE fecha_operacion = ?
+                  AND UPPER(TRIM(codigo_agente)) = ?
+                  AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
             """
-            SELECT strftime('%H', fecha_hora) AS hora_str,
-                   LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
-                   UPPER(TRIM(COALESCE(agente_contraparte, ''))) AS contraparte,
-                   TRIM(COALESCE(punto_medida, '')) AS punto,
-                   UPPER(TRIM(COALESCE(tipo_contrato, ''))) AS tipo_contrato,
-                   LOWER(TRIM(COALESCE(tipo_oferta, ''))) AS tipo_oferta,
-                   COALESCE(mw_predespachados, 0.0) AS mwh
-            FROM fact_contratos_tcp
-            WHERE fecha_operacion = ?
-              AND UPPER(TRIM(codigo_agente)) = ?
-              AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
-            """,
-            conn,
-            params=[fecha_str, ag_cod],
-        )
+            sql_top = """
+                SELECT TO_CHAR(fecha_hora::timestamp, 'HH24') AS hora_str,
+                       LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
+                       COALESCE(precio_exante, 0.0) AS precio,
+                       COALESCE(mw_predespachados, 0.0) AS mwh
+                FROM mer.fact_oportunidad_top
+                WHERE fecha_operacion = ?
+                  AND UPPER(TRIM(codigo_agente)) = ?
+                  AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
+            """
+        else:
+            sql_tcp = """
+                SELECT strftime('%H', fecha_hora) AS hora_str,
+                       LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
+                       UPPER(TRIM(COALESCE(agente_contraparte, ''))) AS contraparte,
+                       TRIM(COALESCE(punto_medida, '')) AS punto,
+                       UPPER(TRIM(COALESCE(tipo_contrato, ''))) AS tipo_contrato,
+                       LOWER(TRIM(COALESCE(tipo_oferta, ''))) AS tipo_oferta,
+                       COALESCE(mw_predespachados, 0.0) AS mwh
+                FROM fact_contratos_tcp
+                WHERE fecha_operacion = ?
+                  AND UPPER(TRIM(codigo_agente)) = ?
+                  AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
+            """
+            sql_top = """
+                SELECT strftime('%H', fecha_hora) AS hora_str,
+                       LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
+                       COALESCE(precio_exante, 0.0) AS precio,
+                       COALESCE(mw_predespachados, 0.0) AS mwh
+                FROM fact_oportunidad_top
+                WHERE fecha_operacion = ?
+                  AND UPPER(TRIM(codigo_agente)) = ?
+                  AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
+            """
+
+        df_tcp = ejecutar_consulta_df(sql_tcp, conn, params=[fecha_str, ag_cod])
     except Exception:
         try:
             conn.rollback()
@@ -412,20 +456,7 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
         )
 
     try:
-        df_top = ejecutar_consulta_df(
-            """
-            SELECT strftime('%H', fecha_hora) AS hora_str,
-                   LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
-                   COALESCE(precio_exante, 0.0) AS precio,
-                   COALESCE(mw_predespachados, 0.0) AS mwh
-            FROM fact_oportunidad_top
-            WHERE fecha_operacion = ?
-              AND UPPER(TRIM(codigo_agente)) = ?
-              AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
-            """,
-            conn,
-            params=[fecha_str, ag_cod],
-        )
+        df_top = ejecutar_consulta_df(sql_top, conn, params=[fecha_str, ag_cod])
     except Exception:
         try:
             conn.rollback()
@@ -441,8 +472,7 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
 
     if not df_tcp.empty:
         for _, r in df_tcp.iterrows():
-            h_raw = _limpiar_str(r.get("hora_str")).zfill(2)[:2]
-            hora = f"{h_raw}:00" if h_raw.isdigit() else "00:00"
+            hora = _normalizar_hora_hh00(r.get("hora_str"))
             if hora not in op_compra_mwh:
                 continue
 
@@ -476,8 +506,7 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
 
     if not df_top.empty:
         for _, r in df_top.iterrows():
-            h_raw = _limpiar_str(r.get("hora_str")).zfill(2)[:2]
-            hora = f"{h_raw}:00" if h_raw.isdigit() else "00:00"
+            hora = _normalizar_hora_hh00(r.get("hora_str"))
             if hora not in op_compra_mwh:
                 continue
 
