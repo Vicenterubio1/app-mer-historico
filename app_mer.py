@@ -15,7 +15,6 @@ from reportlab.platypus import (
     Paragraph,
     Spacer,
     Image,
-    KeepTogether,
 )
 
 from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres, ESQUEMA_PG
@@ -428,15 +427,15 @@ def generar_pdf_diario_agente_cnd(
     st_hdr = ParagraphStyle(
         "HdrTabla",
         fontName="Helvetica-Bold",
-        fontSize=6.8,
-        leading=8.2,
+        fontSize=6.6,
+        leading=8.0,
         alignment=TA_CENTER,
     )
     st_hdr_small = ParagraphStyle(
         "HdrTablaSmall",
         fontName="Helvetica-Bold",
-        fontSize=6.4,
-        leading=7.6,
+        fontSize=6.2,
+        leading=7.4,
         alignment=TA_CENTER,
     )
     st_firma = ParagraphStyle(
@@ -666,22 +665,25 @@ def generar_pdf_diario_agente_cnd(
         ("FONTNAME", (0, 0), (-1, 5), "Helvetica-Bold"),
         ("FONTNAME", (0, 6), (-1, -2), "Helvetica"),
         ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
-        ("FONTSIZE", (0, 6), (-1, -1), 6.8),
+        ("FONTSIZE", (0, 6), (-1, -1), 6.6),
         ("ALIGN", (0, 0), (-1, 5), "CENTER"),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("ALIGN", (0, 6), (0, -1), "CENTER"),
         ("ALIGN", (1, 6), (-1, -1), "RIGHT"),
         ("BACKGROUND", (0, 0), (-1, 5), colors.HexColor("#F8FAFC")),
         ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#EEF2F6")),
-        ("TOPPADDING", (0, 0), (-1, 5), 1.5),
-        ("BOTTOMPADDING", (0, 0), (-1, 5), 1.5),
-        ("TOPPADDING", (0, 6), (-1, -1), 1.25),
-        ("BOTTOMPADDING", (0, 6), (-1, -1), 1.25),
-        ("LEFTPADDING", (0, 0), (-1, -1), 2.0),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 2.0),
+        ("TOPPADDING", (0, 0), (-1, 5), 1.4),
+        ("BOTTOMPADDING", (0, 0), (-1, 5), 1.4),
+        ("TOPPADDING", (0, 6), (-1, -1), 1.2),
+        ("BOTTOMPADDING", (0, 6), (-1, -1), 1.2),
+        ("LEFTPADDING", (0, 0), (-1, -1), 1.8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 1.8),
     ]
     estilo.extend(spans)
     tabla.setStyle(TableStyle(estilo))
+
+    elementos.append(tabla)
+    elementos.append(Spacer(1, 4 * mm))
 
     nombre_firma = _limpiar_str(elaborado_por) or "____________________________________"
     lineas_firma = [
@@ -698,8 +700,7 @@ def generar_pdf_diario_agente_cnd(
             ("BOTTOMPADDING", (0, 0), (-1, -1), 0.5),
         ])
     )
-
-    elementos.append(KeepTogether([tabla, Spacer(1, 5 * mm), tbl_firma]))
+    elementos.append(tbl_firma)
 
     doc.build(elementos)
     return ruta_salida
