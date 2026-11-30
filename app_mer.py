@@ -1149,14 +1149,23 @@ with tab_reportes:
         # ==========================================
         st.subheader("📑 Informe Diario de Transacciones Regionales por Agente (PDF CND)")
         st.caption(
-            "Genera el cuadro diario horario (00:00 a 23:00) por agente nacional desglosando cada contrato por contraparte y punto de medida, más compras y ventas de oportunidad."
+            "Genera el cuadro diario horario (00:00 a 23:00) por agente desglosando cada contrato por contraparte y punto de medida, más compras y ventas de oportunidad."
         )
 
         agentes_activos_diario = cargar_agentes_nacionales_activos()
         if not agentes_activos_diario:
-            st.info("Aún no hay agentes nacionales registrados para generar el informe diario.")
+            st.info("Aún no hay agentes registrados para generar el informe diario.")
         else:
-            col_d1, col_d2, col_d3, col_d4 = st.columns([1.0, 1.7, 1.1, 1.2])
+            opciones_pais_diario = [
+                "TODOS (Regional)",
+                "HN - Honduras",
+                "GT - Guatemala",
+                "SV - El Salvador",
+                "NI - Nicaragua",
+                "CR - Costa Rica",
+                "PA - Panamá",
+            ]
+            col_d1, col_dpais, col_d2, col_d3, col_d4 = st.columns([0.9, 1.0, 1.6, 1.1, 1.1])
             with col_d1:
                 fecha_diario_sel = st.selectbox(
                     "Fecha Operativa:",
@@ -1166,20 +1175,62 @@ with tab_reportes:
                     on_change=limpiar_descarga,
                     args=("pdf_diario_ag_bytes", "pdf_diario_ag_nombre"),
                 )
-            with col_d2:
-                idx_denee = agentes_activos_diario.index("3DENEE") if "3DENEE" in agentes_activos_diario else 0
-                ag_diario_sel = st.selectbox(
-                    "Agente Nacional:",
-                    options=agentes_activos_diario,
-                    index=idx_denee,
-                    format_func=fmt_ag,
-                    key="diario_ag_cod",
+            with col_dpais:
+                pais_diario_opt = st.selectbox(
+                    "País:",
+                    options=opciones_pais_diario,
+                    index=1,
+                    key="diario_ag_pais",
                     on_change=limpiar_descarga,
                     args=("pdf_diario_ag_bytes", "pdf_diario_ag_nombre"),
                 )
+                pais_diario_cod = (
+                    None
+                    if pais_diario_opt.startswith("TODOS")
+                    else pais_diario_opt.split(" - ")[0]
+                )
+
+            agentes_diario_filtrados = [
+                ag
+                for ag in agentes_activos_diario
+                if not pais_diario_cod
+                or PREFIJO_PAIS.get(limpiar_codigo(ag)[:1], "OTRO") == pais_diario_cod
+            ]
+
+            with col_d2:
+                if agentes_diario_filtrados:
+                    idx_def_ag = (
+                        agentes_diario_filtrados.index("3DENEE")
+                        if "3DENEE" in agentes_diario_filtrados
+                        else 0
+                    )
+                    ag_diario_sel = st.selectbox(
+                        "Agente:",
+                        options=agentes_diario_filtrados,
+                        index=idx_def_ag,
+                        format_func=fmt_ag,
+                        key="diario_ag_cod",
+                        on_change=limpiar_descarga,
+                        args=("pdf_diario_ag_bytes", "pdf_diario_ag_nombre"),
+                    )
+                else:
+                    ag_diario_sel = None
+                    st.selectbox(
+                        "Agente:",
+                        options=["Sin agentes en el país seleccionado"],
+                        disabled=True,
+                        key="diario_ag_cod_vacio",
+                    )
+
             with col_d3:
                 st.markdown("<br>", unsafe_allow_html=True)
-                if st.button("📄 Generar PDF Diario Agente", type="primary", use_container_width=True, key="btn_pdf_diario_ag"):
+                if st.button(
+                    "📄 Generar PDF Diario Agente",
+                    type="primary",
+                    use_container_width=True,
+                    disabled=not bool(ag_diario_sel),
+                    key="btn_pdf_diario_ag",
+                ):
                     c_d_pdf = obtener_conexion()
                     try:
                         asegurar_esquema(c_d_pdf)
@@ -1212,40 +1263,43 @@ with tab_reportes:
                         args=("pdf_diario_ag_bytes", "pdf_diario_ag_nombre"),
                     )
 
-            datos_diario_prev = cargar_datos_diarios_agente_cache(fecha_diario_sel, ag_diario_sel)
-            df_d_prev = datos_diario_prev["df_resumen"].copy()
-            if not df_d_prev.empty:
-                fila_tot_d = {"Hora": "TOTAL"}
-                for col_d in df_d_prev.columns:
-                    if col_d == "Hora":
-                        continue
-                    if "(US$/MWh)" in col_d:
-                        col_mwh_ref = col_d.replace("(US$/MWh)", "(MWh)")
-                        tot_m = df_d_prev[col_mwh_ref].sum() if col_mwh_ref in df_d_prev.columns else 0.0
-                        fila_tot_d[col_d] = (
-                            float((df_d_prev[col_d] * df_d_prev[col_mwh_ref]).sum() / tot_m)
-                            if tot_m > 1e-9
-                            else 0.0
-                        )
-                    else:
-                        fila_tot_d[col_d] = float(df_d_prev[col_d].sum())
-                df_d_prev = pd.concat([df_d_prev, pd.DataFrame([fila_tot_d])], ignore_index=True)
+            if ag_diario_sel:
+                datos_diario_prev = cargar_datos_diarios_agente_cache(fecha_diario_sel, ag_diario_sel)
+                df_d_prev = datos_diario_prev["df_resumen"].copy()
+                if not df_d_prev.empty:
+                    fila_tot_d = {"Hora": "TOTAL"}
+                    for col_d in df_d_prev.columns:
+                        if col_d == "Hora":
+                            continue
+                        if "(US$/MWh)" in col_d:
+                            col_mwh_ref = col_d.replace("(US$/MWh)", "(MWh)")
+                            tot_m = df_d_prev[col_mwh_ref].sum() if col_mwh_ref in df_d_prev.columns else 0.0
+                            fila_tot_d[col_d] = (
+                                float((df_d_prev[col_d] * df_d_prev[col_mwh_ref]).sum() / tot_m)
+                                if tot_m > 1e-9
+                                else 0.0
+                            )
+                        else:
+                            fila_tot_d[col_d] = float(df_d_prev[col_d].sum())
+                    df_d_prev = pd.concat([df_d_prev, pd.DataFrame([fila_tot_d])], ignore_index=True)
 
-                fmt_d_cols = {}
-                for col_d in df_d_prev.columns:
-                    if col_d == "Hora":
-                        continue
-                    if "Op." in col_d:
-                        fmt_d_cols[col_d] = "{:,.2f}"
-                    else:
-                        fmt_d_cols[col_d] = "{:,.3f}"
+                    fmt_d_cols = {}
+                    for col_d in df_d_prev.columns:
+                        if col_d == "Hora":
+                            continue
+                        if "Op." in col_d:
+                            fmt_d_cols[col_d] = "{:,.2f}"
+                        else:
+                            fmt_d_cols[col_d] = "{:,.3f}"
 
-                st.dataframe(
-                    df_d_prev.style.format(fmt_d_cols),
-                    use_container_width=True,
-                    hide_index=True,
-                    height=310,
-                )
+                    st.dataframe(
+                        df_d_prev.style.format(fmt_d_cols),
+                        use_container_width=True,
+                        hide_index=True,
+                        height=310,
+                    )
+            else:
+                st.info("No hay agentes con registros para el país seleccionado.")
 
         st.divider()
 
