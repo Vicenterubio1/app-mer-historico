@@ -64,44 +64,56 @@ def _limpiar_str(val):
 
 def _asegurar_columnas_diario(conn):
     """Garantiza compatibilidad de columnas en fact_contratos_tcp y fact_oportunidad_top."""
+    try:
+        conn.rollback()
+    except Exception:
+        pass
+
     cur = conn.cursor()
-    if es_postgres(conn):
-        cur.execute(
-            """
-            SELECT column_name
-            FROM information_schema.columns
-            WHERE table_schema = 'mer'
-              AND table_name = 'fact_contratos_tcp'
-            """
-        )
-        cols_tcp = {r[0].lower() for r in cur.fetchall()}
-        if "punto_medida" not in cols_tcp:
-            ejecutar_sql(cur, "ALTER TABLE fact_contratos_tcp ADD COLUMN punto_medida TEXT DEFAULT ''")
+    try:
+        if es_postgres(conn):
+            cur.execute(
+                """
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = 'mer'
+                  AND table_name = 'fact_contratos_tcp'
+                """
+            )
+            cols_tcp = {r[0].lower() for r in cur.fetchall()}
+            if "punto_medida" not in cols_tcp:
+                ejecutar_sql(cur, "ALTER TABLE fact_contratos_tcp ADD COLUMN punto_medida TEXT DEFAULT ''")
 
-        cur.execute(
-            """
-            SELECT column_name
-            FROM information_schema.columns
-            WHERE table_schema = 'mer'
-              AND table_name = 'fact_oportunidad_top'
-            """
-        )
-        cols_top = {r[0].lower() for r in cur.fetchall()}
-        if "precio_exante" not in cols_top:
-            ejecutar_sql(cur, "ALTER TABLE fact_oportunidad_top ADD COLUMN precio_exante REAL DEFAULT 0.0")
-    else:
-        cur.execute("PRAGMA table_info(fact_contratos_tcp)")
-        cols_tcp = {str(r[1]).lower() for r in cur.fetchall()}
-        if "punto_medida" not in cols_tcp:
-            ejecutar_sql(cur, "ALTER TABLE fact_contratos_tcp ADD COLUMN punto_medida TEXT DEFAULT ''")
+            cur.execute(
+                """
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = 'mer'
+                  AND table_name = 'fact_oportunidad_top'
+                """
+            )
+            cols_top = {r[0].lower() for r in cur.fetchall()}
+            if "precio_exante" not in cols_top:
+                ejecutar_sql(cur, "ALTER TABLE fact_oportunidad_top ADD COLUMN precio_exante REAL DEFAULT 0.0")
+        else:
+            cur.execute("PRAGMA table_info(fact_contratos_tcp)")
+            cols_tcp = {str(r[1]).lower() for r in cur.fetchall()}
+            if "punto_medida" not in cols_tcp:
+                ejecutar_sql(cur, "ALTER TABLE fact_contratos_tcp ADD COLUMN punto_medida TEXT DEFAULT ''")
 
-        cur.execute("PRAGMA table_info(fact_oportunidad_top)")
-        cols_top = {str(r[1]).lower() for r in cur.fetchall()}
-        if "precio_exante" not in cols_top:
-            ejecutar_sql(cur, "ALTER TABLE fact_oportunidad_top ADD COLUMN precio_exante REAL DEFAULT 0.0")
+            cur.execute("PRAGMA table_info(fact_oportunidad_top)")
+            cols_top = {str(r[1]).lower() for r in cur.fetchall()}
+            if "precio_exante" not in cols_top:
+                ejecutar_sql(cur, "ALTER TABLE fact_oportunidad_top ADD COLUMN precio_exante REAL DEFAULT 0.0")
 
-    conn.commit()
-    cur.close()
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    finally:
+        cur.close()
 
 
 def _obtener_mapa_agentes(conn):
@@ -120,17 +132,16 @@ def _obtener_mapa_agentes(conn):
             if cod and nom:
                 mapa[cod] = nom
     except Exception:
-        pass
+        try:
+            conn.rollback()
+        except Exception:
+            pass
     return mapa
 
 
 def _obtener_mapa_precios_ofertas_diario(conn, fecha_str):
     """
-    Lee los precios de oferta en US$/MWh para la fecha operativa.
-    Soporta tablas de ofertas si existen y devuelve:
-    - por_fh: {(nodo_upper, fecha_iso, hora_2dig): precio_float}
-    - por_h:  {(nodo_upper, hora_2dig): precio_float}
-    - por_n:  {nodo_upper: precio_promedio_float}
+    Lee los precios de oferta en US$/MWh para la fecha operativa si existe la tabla.
     """
     por_fh = {}
     por_h = {}
@@ -148,6 +159,10 @@ def _obtener_mapa_precios_ofertas_diario(conn, fecha_str):
             conn,
         )
     except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         df_of = pd.DataFrame()
 
     if not df_of.empty:
@@ -155,10 +170,7 @@ def _obtener_mapa_precios_ofertas_diario(conn, fecha_str):
             nodo = _limpiar_str(r.get("nodo")).upper()
             f_op = _limpiar_str(r.get("fecha_op"))[:10]
             h_raw = _limpiar_str(r.get("hora_raw")).replace(":00", "").strip()
-            if h_raw.isdigit():
-                h_str = f"{int(h_raw):02d}"
-            else:
-                h_str = ""
+            h_str = f"{int(h_raw):02d}" if h_raw.isdigit() else ""
             try:
                 pr = float(r.get("precio") or 0.0)
             except Exception:
@@ -182,21 +194,18 @@ def _obtener_mapa_precios_ofertas_diario(conn, fecha_str):
 def _resolver_precio_item(item, hora_str, fecha_str, precios_contratos, mapa_ofertas_bd):
     """
     Resuelve el precio en US$/MWh para un contrato en una hora dada (ej. '00'..'23').
-    Prioriza precios pasados externamente (`precios_contratos`) y luego ofertas en BD.
     """
     h_2d = str(hora_str or "00").replace(":00", "").strip().zfill(2)[:2]
     tipo = _limpiar_str(item.get("tipo")).lower()
     cp = _limpiar_str(item.get("contraparte")).upper()
     pto = _limpiar_str(item.get("punto")).upper()
 
-    # 1. Precio explícito por hora dentro del item si existe
     precios_hora_item = item.get("precios_hora")
     if isinstance(precios_hora_item, dict):
         for k_h in (f"{h_2d}:00", h_2d):
             if k_h in precios_hora_item and precios_hora_item[k_h] is not None:
                 return float(precios_hora_item[k_h] or 0.0)
 
-    # 2. Mapa externo pasado a construir_datos_diarios_agente
     if isinstance(precios_contratos, dict):
         if "por_fh" in precios_contratos or "por_h" in precios_contratos or "por_n" in precios_contratos:
             p_fh = precios_contratos.get("por_fh") or {}
@@ -221,7 +230,6 @@ def _resolver_precio_item(item, hora_str, fecha_str, precios_contratos, mapa_ofe
                 if clave in precios_contratos and precios_contratos[clave] is not None:
                     return float(precios_contratos[clave] or 0.0)
 
-    # 3. Ofertas cargadas en BD para esa fecha / hora / nodo
     if isinstance(mapa_ofertas_bd, dict) and pto:
         p_fh = mapa_ofertas_bd.get("por_fh") or {}
         p_h = mapa_ofertas_bd.get("por_h") or {}
@@ -233,7 +241,6 @@ def _resolver_precio_item(item, hora_str, fecha_str, precios_contratos, mapa_ofe
         if pto in p_n:
             return float(p_n[pto] or 0.0)
 
-    # 4. Precio base guardado en el propio item si existe
     if item.get("precio_usd_mwh") is not None:
         return float(item.get("precio_usd_mwh") or 0.0)
 
@@ -308,6 +315,10 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
             params=[fecha_str, ag_cod],
         )
     except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         df_tcp = pd.DataFrame(
             columns=["hora_str", "tipo", "contraparte", "punto", "tipo_contrato", "tipo_oferta", "mwh"]
         )
@@ -328,6 +339,10 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
             params=[fecha_str, ag_cod],
         )
     except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         df_top = pd.DataFrame(columns=["hora_str", "tipo", "precio", "mwh"])
 
     contratos_map = {}
@@ -390,7 +405,6 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
                 op_venta_mwh[hora] += mwh
                 op_venta_monto[hora] += monto
 
-    # Calcular precio y monto horario por contrato
     for item in contratos_map.values():
         for h in horas:
             mwh_h = float(item["valores"].get(h, 0.0) or 0.0)
