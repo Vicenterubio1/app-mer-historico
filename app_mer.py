@@ -153,6 +153,25 @@ def _obtener_precios_contratos_desde_ofertas(conn, fecha_inicio=None, fecha_fin=
     return precios_dict
 
 
+def _cruzar_precios_en_datos(datos, precios_of):
+    if not precios_of or not isinstance(datos, dict):
+        return datos
+    for lista_key in ("compras_cont", "ventas_cont"):
+        for item in datos.get(lista_key, []):
+            tipo = str(item.get("tipo_transaccion") or ("r" if lista_key == "compras_cont" else "i")).strip().lower()
+            cp = str(item.get("contraparte") or "").strip().upper()
+            punto = str(item.get("punto") or "").strip().upper()
+            pr = precios_of.get((tipo, cp, punto))
+            if pr is None:
+                pr = precios_of.get((tipo, punto))
+            if pr is not None:
+                item["precio_usd_mwh"] = float(pr)
+                if "montos" in item and isinstance(item["montos"], dict):
+                    for clave_k, mwh_v in item.get("valores", {}).items():
+                        item["montos"][clave_k] = float(mwh_v or 0.0) * float(pr)
+    return datos
+
+
 # ==========================================
 # CONTROL DE ACCESO PERSONALIZADO (st.secrets)
 # ==========================================
@@ -662,29 +681,28 @@ def cargar_agentes_nacionales_activos():
         c.close()
 
 
-@st.cache_data(ttl=300, show_spinner=False)
 def cargar_datos_diarios_agente_cache(fecha_op, ag_cod):
     c = obtener_conexion()
     try:
         asegurar_esquema(c)
+        datos = construir_datos_diarios_agente(c, fecha_op, ag_cod)
         precios_of = _obtener_precios_contratos_desde_ofertas(c, fecha_inicio=fecha_op, fecha_fin=fecha_op)
-        return construir_datos_diarios_agente(c, fecha_op, ag_cod, precios_contratos=precios_of)
+        return _cruzar_precios_en_datos(datos, precios_of)
     finally:
         c.close()
 
 
-@st.cache_data(ttl=300, show_spinner=False)
 def cargar_datos_mensuales_agente_cache(anio_op, mes_op, ag_cod):
     c = obtener_conexion()
     try:
         asegurar_esquema(c)
+        datos = construir_datos_mensuales_agente(c, anio_op, mes_op, ag_cod)
         precios_of = _obtener_precios_contratos_desde_ofertas(c)
-        return construir_datos_mensuales_agente(c, anio_op, mes_op, ag_cod, precios_contratos=precios_of)
+        return _cruzar_precios_en_datos(datos, precios_of)
     finally:
         c.close()
 
 
-@st.cache_data(ttl=300, show_spinner=False)
 def cargar_datos_mensuales_todos_agentes_cache(anio_op, mes_op, agentes_lista, pais_pref):
     c = obtener_conexion()
     try:
@@ -1176,7 +1194,7 @@ with tab_reportes:
             if df.empty or "tipo" not in df.columns:
                 return 0.0
             fila = df[df["tipo"] == tipo]
-            return float(fila[col].iloc[0]) if fila.empty is False and pd.notna(fila[col].iloc[0]) else 0.0
+            return float(fila[col].iloc[0]) if not fila.empty and pd.notna(fila[col].iloc[0]) else 0.0
 
         tcp_iny_pred = extraer_val(df_tcp_res, "i", "predespachada")
         tcp_iny_decl = extraer_val(df_tcp_res, "i", "declarada")
@@ -1310,16 +1328,12 @@ with tab_reportes:
                     c_d_pdf = obtener_conexion()
                     try:
                         asegurar_esquema(c_d_pdf)
-                        precios_of_d = _obtener_precios_contratos_desde_ofertas(
-                            c_d_pdf, fecha_inicio=fecha_diario_sel, fecha_fin=fecha_diario_sel
-                        )
                         ruta_pdf_d = generar_pdf_diario_agente_cnd(
                             conn=c_d_pdf,
                             fecha_operacion=fecha_diario_sel,
                             codigo_agente=ag_diario_sel,
                             ruta_logo="logo_cnd.png",
                             elaborado_por=usuario_actual.get("nombre", ""),
-                            precios_contratos=precios_of_d,
                         )
                     finally:
                         c_d_pdf.close()
@@ -1467,7 +1481,6 @@ with tab_reportes:
                     c_m_pdf = obtener_conexion()
                     try:
                         asegurar_esquema(c_m_pdf)
-                        precios_of_m = _obtener_precios_contratos_desde_ofertas(c_m_pdf)
                         ruta_pdf_m = generar_pdf_mensual_agente_cnd(
                             conn=c_m_pdf,
                             anio=anio_m_ag,
@@ -1475,7 +1488,6 @@ with tab_reportes:
                             codigo_agente=ag_mensual_sel,
                             ruta_logo="logo_cnd.png",
                             elaborado_por=usuario_actual.get("nombre", ""),
-                            precios_contratos=precios_of_m,
                         )
                     finally:
                         c_m_pdf.close()
