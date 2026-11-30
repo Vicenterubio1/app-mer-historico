@@ -14,8 +14,7 @@ MAPEO_NODO_OFERTA_DEFAULT = {
     "6GPANAM|3_3310_006": "PRADOS",
 }
 
-# Posibles nombres o variantes con las que puede aparecer cada nodo en BD
-# (por ejemplo según cómo se nombró el archivo o la unidad).
+# Posibles nombres o variantes con las que puede aparecer cada nodo en BD.
 ALIAS_NODOS_OFERTA = {
     "COPAN": [
         "COPAN",
@@ -63,7 +62,7 @@ def _normalizar_fecha(val):
     s = _limpiar_texto(val)
     if not s:
         return ""
-    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m/%Y", "%Y/%m/%d", "%Y-%m-%d %H:%M:%S"):
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%Y-%m-%d %H:%M:%S"):
         try:
             return datetime.strptime(s[:19], fmt).strftime("%Y-%m-%d")
         except ValueError:
@@ -103,64 +102,51 @@ def _detectar_nodo(nombre_archivo, nodo_override=None):
     return _sin_tildes(base.strip()).upper() or "SIN_NODO"
 
 
+def _tabla_ofertas_ref(conn):
+    return "mer.dim_precios_ofertas_horarios" if es_postgres(conn) else "dim_precios_ofertas_horarios"
+
+
+def _tabla_mapeo_ref(conn):
+    return "mer.dim_mapeo_contratos_ofertas" if es_postgres(conn) else "dim_mapeo_contratos_ofertas"
+
+
 def asegurar_tabla_ofertas(conn):
     cur = conn.cursor()
+    tbl = _tabla_ofertas_ref(conn)
     if es_postgres(conn):
-        ejecutar_sql(
-            cur,
-            """
-            CREATE TABLE IF NOT EXISTS dim_precios_ofertas_horarios (
-                nodo TEXT NOT NULL,
-                fecha_operacion TEXT NOT NULL,
-                hora TEXT NOT NULL,
-                precio_usd_mwh REAL NOT NULL DEFAULT 0.0,
-                archivo_origen TEXT DEFAULT '',
-                PRIMARY KEY (nodo, fecha_operacion, hora)
-            )
-            """,
+        ejecutar_sql(cur, "CREATE SCHEMA IF NOT EXISTS mer")
+    ejecutar_sql(
+        cur,
+        f"""
+        CREATE TABLE IF NOT EXISTS {tbl} (
+            nodo TEXT NOT NULL,
+            fecha_operacion TEXT NOT NULL,
+            hora TEXT NOT NULL,
+            precio_usd_mwh REAL NOT NULL DEFAULT 0.0,
+            archivo_origen TEXT DEFAULT '',
+            PRIMARY KEY (nodo, fecha_operacion, hora)
         )
-    else:
-        ejecutar_sql(
-            cur,
-            """
-            CREATE TABLE IF NOT EXISTS dim_precios_ofertas_horarios (
-                nodo TEXT NOT NULL,
-                fecha_operacion TEXT NOT NULL,
-                hora TEXT NOT NULL,
-                precio_usd_mwh REAL NOT NULL DEFAULT 0.0,
-                archivo_origen TEXT DEFAULT '',
-                PRIMARY KEY (nodo, fecha_operacion, hora)
-            )
-            """,
-        )
+        """,
+    )
     conn.commit()
     cur.close()
 
 
 def asegurar_tabla_mapeo_ofertas(conn):
     cur = conn.cursor()
+    tbl = _tabla_mapeo_ref(conn)
     if es_postgres(conn):
-        ejecutar_sql(
-            cur,
-            """
-            CREATE TABLE IF NOT EXISTS dim_mapeo_contratos_ofertas (
-                clave_contrato TEXT PRIMARY KEY,
-                nodo_oferta TEXT NOT NULL,
-                actualizado_en TEXT DEFAULT ''
-            )
-            """,
+        ejecutar_sql(cur, "CREATE SCHEMA IF NOT EXISTS mer")
+    ejecutar_sql(
+        cur,
+        f"""
+        CREATE TABLE IF NOT EXISTS {tbl} (
+            clave_contrato TEXT PRIMARY KEY,
+            nodo_oferta TEXT NOT NULL,
+            actualizado_en TEXT DEFAULT ''
         )
-    else:
-        ejecutar_sql(
-            cur,
-            """
-            CREATE TABLE IF NOT EXISTS dim_mapeo_contratos_ofertas (
-                clave_contrato TEXT PRIMARY KEY,
-                nodo_oferta TEXT NOT NULL,
-                actualizado_en TEXT DEFAULT ''
-            )
-            """,
-        )
+        """,
+    )
     conn.commit()
     cur.close()
 
@@ -174,12 +160,13 @@ def guardar_mapeo_contrato_oferta(conn, clave_contrato, nodo_oferta):
         return False
 
     ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    tbl = _tabla_mapeo_ref(conn)
     cur = conn.cursor()
     if es_postgres(conn):
         ejecutar_sql(
             cur,
-            """
-            INSERT INTO dim_mapeo_contratos_ofertas (clave_contrato, nodo_oferta, actualizado_en)
+            f"""
+            INSERT INTO {tbl} (clave_contrato, nodo_oferta, actualizado_en)
             VALUES (%s, %s, %s)
             ON CONFLICT (clave_contrato)
             DO UPDATE SET
@@ -191,8 +178,8 @@ def guardar_mapeo_contrato_oferta(conn, clave_contrato, nodo_oferta):
     else:
         ejecutar_sql(
             cur,
-            """
-            INSERT OR REPLACE INTO dim_mapeo_contratos_ofertas (clave_contrato, nodo_oferta, actualizado_en)
+            f"""
+            INSERT OR REPLACE INTO {tbl} (clave_contrato, nodo_oferta, actualizado_en)
             VALUES (?, ?, ?)
             """,
             (clave_clean, nodo_clean, ahora),
@@ -211,8 +198,9 @@ def obtener_mapa_asociaciones_ofertas(conn):
     }
     try:
         asegurar_tabla_mapeo_ofertas(conn)
+        tbl = _tabla_mapeo_ref(conn)
         df = ejecutar_consulta_df(
-            "SELECT clave_contrato, nodo_oferta FROM dim_mapeo_contratos_ofertas",
+            f"SELECT clave_contrato, nodo_oferta FROM {tbl}",
             conn,
         )
         if not df.empty:
@@ -233,8 +221,9 @@ def listar_nodos_ofertas_disponibles(conn):
     """Lista los nodos distintos cargados en dim_precios_ofertas_horarios."""
     try:
         asegurar_tabla_ofertas(conn)
+        tbl = _tabla_ofertas_ref(conn)
         df = ejecutar_consulta_df(
-            "SELECT DISTINCT UPPER(TRIM(nodo)) AS nodo FROM dim_precios_ofertas_horarios ORDER BY 1",
+            f"SELECT DISTINCT UPPER(TRIM(nodo)) AS nodo FROM {tbl} ORDER BY 1",
             conn,
         )
         if not df.empty:
@@ -355,6 +344,7 @@ def cargar_ofertas_excel(conn, archivos, nodos_por_archivo=None):
     total_filas = 0
     nodos_cargados = set()
 
+    tbl = _tabla_ofertas_ref(conn)
     cur = conn.cursor()
     pg = es_postgres(conn)
 
@@ -369,8 +359,8 @@ def cargar_ofertas_excel(conn, archivos, nodos_por_archivo=None):
             if pg:
                 ejecutar_sql(
                     cur,
-                    """
-                    INSERT INTO dim_precios_ofertas_horarios
+                    f"""
+                    INSERT INTO {tbl}
                         (nodo, fecha_operacion, hora, precio_usd_mwh, archivo_origen)
                     VALUES (%s, %s, %s, %s, %s)
                     ON CONFLICT (nodo, fecha_operacion, hora)
@@ -389,8 +379,8 @@ def cargar_ofertas_excel(conn, archivos, nodos_por_archivo=None):
             else:
                 ejecutar_sql(
                     cur,
-                    """
-                    INSERT OR REPLACE INTO dim_precios_ofertas_horarios
+                    f"""
+                    INSERT OR REPLACE INTO {tbl}
                         (nodo, fecha_operacion, hora, precio_usd_mwh, archivo_origen)
                     VALUES (?, ?, ?, ?, ?)
                     """,
@@ -419,12 +409,13 @@ def obtener_mapa_precios_ofertas(conn, fecha_inicio=None, fecha_fin=None):
     y fallback por nodo {(NODO_UPPER, 'HH:00'): precio_usd_mwh}.
     """
     asegurar_tabla_ofertas(conn)
-    sql = """
+    tbl = _tabla_ofertas_ref(conn)
+    sql = f"""
         SELECT UPPER(TRIM(nodo)) AS nodo,
                fecha_operacion,
                hora,
                precio_usd_mwh
-        FROM dim_precios_ofertas_horarios
+        FROM {tbl}
         WHERE 1=1
     """
     params = []
@@ -441,7 +432,7 @@ def obtener_mapa_precios_ofertas(conn, fecha_inicio=None, fecha_fin=None):
     if not df.empty:
         for _, r in df.iterrows():
             nodo = _sin_tildes(_limpiar_texto(r.get("nodo"))).upper()
-            f_iso = _limpiar_texto(r.get("fecha_operacion"))[:10]
+            f_iso = _normalizar_fecha(r.get("fecha_operacion"))
             h_str = _normalizar_hora(r.get("hora"))
             pr = float(r.get("precio_usd_mwh") or 0.0)
             if nodo and h_str:
