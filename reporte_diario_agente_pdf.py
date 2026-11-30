@@ -5,7 +5,6 @@ import pandas as pd
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter, landscape
 from reportlab.lib.units import mm
-from reportlab.lib.utils import ImageReader
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.enums import TA_CENTER
 from reportlab.platypus import (
@@ -16,33 +15,39 @@ from reportlab.platypus import (
     Spacer,
     Image,
 )
+from reportlab.lib.utils import ImageReader
 
-from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres, ESQUEMA_PG
+from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres
 from catalogo_oficial_mer import DIRECTORIO_AGENTES_MER
 
-DIAS_SEMANA_ES = [
-    "lunes",
-    "martes",
-    "miércoles",
-    "jueves",
-    "viernes",
-    "sábado",
-    "domingo",
-]
+MESES_CORTO_ES = {
+    1: "Ene",
+    2: "Feb",
+    3: "Mar",
+    4: "Abr",
+    5: "May",
+    6: "Jun",
+    7: "Jul",
+    8: "Ago",
+    9: "Sep",
+    10: "Oct",
+    11: "Nov",
+    12: "Dic",
+}
 
 MESES_LARGO_ES = {
-    1: "enero",
-    2: "febrero",
-    3: "marzo",
-    4: "abril",
-    5: "mayo",
-    6: "junio",
-    7: "julio",
-    8: "agosto",
-    9: "septiembre",
-    10: "octubre",
-    11: "noviembre",
-    12: "diciembre",
+    1: "Enero",
+    2: "Febrero",
+    3: "Marzo",
+    4: "Abril",
+    5: "Mayo",
+    6: "Junio",
+    7: "Julio",
+    8: "Agosto",
+    9: "Septiembre",
+    10: "Octubre",
+    11: "Noviembre",
+    12: "Diciembre",
 }
 
 
@@ -50,65 +55,68 @@ def _limpiar_str(val):
     if val is None or pd.isna(val):
         return ""
     s = str(val).strip()
-    if s.endswith(".0"):
-        s = s[:-2]
     if s.lower() in ("nan", "none", "null", "<na>"):
         return ""
+    if s.endswith(".0"):
+        s = s[:-2]
     return s
 
 
-def formatear_fecha_larga_es(fecha_str):
-    """Convierte '2026-11-24' -> 'martes, 24 de noviembre de 2026'."""
-    dt = datetime.strptime(str(fecha_str)[:10], "%Y-%m-%d")
-    dia_sem = DIAS_SEMANA_ES[dt.weekday()]
-    mes_nom = MESES_LARGO_ES[dt.month]
-    return f"{dia_sem}, {dt.day} de {mes_nom} de {dt.year}"
-
-
 def _asegurar_columnas_diario(conn):
-    """Garantiza que existan las columnas de puntos de medida en TCP y TOP."""
+    """Garantiza compatibilidad de columnas en fact_contratos_tcp y fact_oportunidad_top."""
     cur = conn.cursor()
-    try:
-        if es_postgres(conn):
-            cur.execute(f"SET search_path TO {ESQUEMA_PG}, public;")
-            ejecutar_sql(cur, "ALTER TABLE fact_contratos_tcp ADD COLUMN IF NOT EXISTS punto_medida TEXT DEFAULT '';")
-            ejecutar_sql(cur, "ALTER TABLE fact_contratos_tcp ADD COLUMN IF NOT EXISTS punto_medida_contraparte TEXT DEFAULT '';")
-            ejecutar_sql(cur, "ALTER TABLE fact_oportunidad_top ADD COLUMN IF NOT EXISTS punto_medida TEXT DEFAULT '';")
-        else:
-            cur.execute("PRAGMA table_info(fact_contratos_tcp);")
-            cols_tcp = [r[1].lower() for r in cur.fetchall()]
-            if "punto_medida" not in cols_tcp:
-                ejecutar_sql(cur, "ALTER TABLE fact_contratos_tcp ADD COLUMN punto_medida TEXT DEFAULT '';")
-            if "punto_medida_contraparte" not in cols_tcp:
-                ejecutar_sql(cur, "ALTER TABLE fact_contratos_tcp ADD COLUMN punto_medida_contraparte TEXT DEFAULT '';")
+    if es_postgres(conn):
+        cur.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'mer'
+              AND table_name = 'fact_contratos_tcp'
+            """
+        )
+        cols_tcp = {r[0].lower() for r in cur.fetchall()}
+        if "punto_medida" not in cols_tcp:
+            ejecutar_sql(cur, "ALTER TABLE fact_contratos_tcp ADD COLUMN punto_medida TEXT DEFAULT ''")
 
-            cur.execute("PRAGMA table_info(fact_oportunidad_top);")
-            cols_top = [r[1].lower() for r in cur.fetchall()]
-            if "punto_medida" not in cols_top:
-                ejecutar_sql(cur, "ALTER TABLE fact_oportunidad_top ADD COLUMN punto_medida TEXT DEFAULT '';")
-        conn.commit()
-    except Exception:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-    finally:
-        cur.close()
+        cur.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'mer'
+              AND table_name = 'fact_oportunidad_top'
+            """
+        )
+        cols_top = {r[0].lower() for r in cur.fetchall()}
+        if "precio_exante" not in cols_top:
+            ejecutar_sql(cur, "ALTER TABLE fact_oportunidad_top ADD COLUMN precio_exante REAL DEFAULT 0.0")
+    else:
+        cur.execute("PRAGMA table_info(fact_contratos_tcp)")
+        cols_tcp = {str(r[1]).lower() for r in cur.fetchall()}
+        if "punto_medida" not in cols_tcp:
+            ejecutar_sql(cur, "ALTER TABLE fact_contratos_tcp ADD COLUMN punto_medida TEXT DEFAULT ''")
+
+        cur.execute("PRAGMA table_info(fact_oportunidad_top)")
+        cols_top = {str(r[1]).lower() for r in cur.fetchall()}
+        if "precio_exante" not in cols_top:
+            ejecutar_sql(cur, "ALTER TABLE fact_oportunidad_top ADD COLUMN precio_exante REAL DEFAULT 0.0")
+
+    conn.commit()
+    cur.close()
 
 
 def _obtener_mapa_agentes(conn):
     mapa = {
-        _limpiar_str(cod): _limpiar_str(nom)
+        _limpiar_str(cod).upper(): _limpiar_str(nom)
         for cod, (nom, _) in DIRECTORIO_AGENTES_MER.items()
     }
     try:
-        df = ejecutar_consulta_df(
+        df_ag = ejecutar_consulta_df(
             "SELECT codigo_agente, nombre_agente FROM dim_catalogo_agentes",
             conn,
         )
-        for _, r in df.iterrows():
-            cod = _limpiar_str(r["codigo_agente"])
-            nom = _limpiar_str(r["nombre_agente"])
+        for _, r in df_ag.iterrows():
+            cod = _limpiar_str(r.get("codigo_agente")).upper()
+            nom = _limpiar_str(r.get("nombre_agente"))
             if cod and nom:
                 mapa[cod] = nom
     except Exception:
@@ -116,253 +124,209 @@ def _obtener_mapa_agentes(conn):
     return mapa
 
 
+def _crear_logo_cnd_ajustado(ruta_logo, alto_objetivo=11.5 * mm, max_ancho=56 * mm):
+    if not ruta_logo or not os.path.exists(ruta_logo):
+        return ""
+    try:
+        ir = ImageReader(ruta_logo)
+        iw, ih = ir.getSize()
+        if not iw or not ih:
+            return ""
+        aspecto = float(iw) / float(ih)
+        h = float(alto_objetivo)
+        w = h * aspecto
+        if w > float(max_ancho):
+            w = float(max_ancho)
+            h = w / aspecto
+        img = Image(ruta_logo, width=w, height=h)
+        img.hAlign = "LEFT"
+        return img
+    except Exception:
+        return ""
+
+
+def _formatear_fecha_corta_es(fecha_iso):
+    dt = datetime.strptime(str(fecha_iso)[:10], "%Y-%m-%d")
+    return f"{dt.day:02d}-{MESES_CORTO_ES[dt.month]}-{str(dt.year)[2:]}"
+
+
+def _formatear_fecha_larga_es(fecha_iso):
+    dt = datetime.strptime(str(fecha_iso)[:10], "%Y-%m-%d")
+    return f"{dt.day:02d} de {MESES_LARGO_ES[dt.month]} de {dt.year}"
+
+
 def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente):
     """
-    Construye la estructura horaria (00:00 a 23:00) y metadatos de columnas
-    para el Informe Diario de Transacciones Regionales de un agente nacional.
+    Construye la estructura horaria (00:00 a 23:00) de un agente para una fecha operativa:
+    - Contratos agrupados por (tipo_transaccion ['r'|'i'], agente_contraparte, punto_medida)
+    - Compras y Ventas de Oportunidad (MWh, US$/MWh, Total US$), incluyendo flexibilidad de ENEE
     """
     _asegurar_columnas_diario(conn)
 
-    ag_clean = _limpiar_str(codigo_agente)
-    fecha_clean = str(fecha_operacion)[:10]
+    fecha_str = str(fecha_operacion)[:10]
+    ag_cod = _limpiar_str(codigo_agente).upper()
     mapa_ag = _obtener_mapa_agentes(conn)
+    nombre_agente = mapa_ag.get(ag_cod) or ag_cod
+    es_enee = "ENEE" in ag_cod
+
+    horas = [f"{h:02d}:00" for h in range(24)]
 
     try:
         df_tcp = ejecutar_consulta_df(
             """
-            SELECT strftime('%H', fecha_hora) AS hora,
-                   TRIM(COALESCE(agente_contraparte, '')) AS contraparte,
-                   TRIM(COALESCE(punto_medida_contraparte, '')) AS pm_cp,
-                   TRIM(COALESCE(punto_medida, '')) AS pm_nac,
+            SELECT strftime('%H', fecha_hora) AS hora_str,
                    LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
+                   UPPER(TRIM(COALESCE(agente_contraparte, ''))) AS contraparte,
+                   TRIM(COALESCE(punto_medida, '')) AS punto,
                    UPPER(TRIM(COALESCE(tipo_contrato, ''))) AS tipo_contrato,
                    LOWER(TRIM(COALESCE(tipo_oferta, ''))) AS tipo_oferta,
                    COALESCE(mw_predespachados, 0.0) AS mwh
             FROM fact_contratos_tcp
             WHERE fecha_operacion = ?
-              AND TRIM(codigo_agente) = ?
+              AND UPPER(TRIM(codigo_agente)) = ?
               AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
             """,
             conn,
-            params=[fecha_clean, ag_clean],
+            params=[fecha_str, ag_cod],
         )
     except Exception:
-        df_tcp = ejecutar_consulta_df(
-            """
-            SELECT strftime('%H', fecha_hora) AS hora,
-                   TRIM(COALESCE(agente_contraparte, '')) AS contraparte,
-                   '' AS pm_cp,
-                   '' AS pm_nac,
-                   LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
-                   UPPER(TRIM(COALESCE(tipo_contrato, ''))) AS tipo_contrato,
-                   LOWER(TRIM(COALESCE(tipo_oferta, ''))) AS tipo_oferta,
-                   COALESCE(mw_predespachados, 0.0) AS mwh
-            FROM fact_contratos_tcp
-            WHERE fecha_operacion = ?
-              AND TRIM(codigo_agente) = ?
-              AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
-            """,
-            conn,
-            params=[fecha_clean, ag_clean],
+        df_tcp = pd.DataFrame(
+            columns=["hora_str", "tipo", "contraparte", "punto", "tipo_contrato", "tipo_oferta", "mwh"]
         )
 
     try:
         df_top = ejecutar_consulta_df(
             """
-            SELECT strftime('%H', fecha_hora) AS hora,
-                   TRIM(COALESCE(punto_medida, '')) AS pm_nac,
+            SELECT strftime('%H', fecha_hora) AS hora_str,
                    LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
                    COALESCE(precio_exante, 0.0) AS precio,
                    COALESCE(mw_predespachados, 0.0) AS mwh
             FROM fact_oportunidad_top
             WHERE fecha_operacion = ?
-              AND TRIM(codigo_agente) = ?
+              AND UPPER(TRIM(codigo_agente)) = ?
               AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
             """,
             conn,
-            params=[fecha_clean, ag_clean],
+            params=[fecha_str, ag_cod],
         )
     except Exception:
-        df_top = ejecutar_consulta_df(
-            """
-            SELECT strftime('%H', fecha_hora) AS hora,
-                   '' AS pm_nac,
-                   LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
-                   COALESCE(precio_exante, 0.0) AS precio,
-                   COALESCE(mw_predespachados, 0.0) AS mwh
-            FROM fact_oportunidad_top
-            WHERE fecha_operacion = ?
-              AND TRIM(codigo_agente) = ?
-              AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
-            """,
-            conn,
-            params=[fecha_clean, ag_clean],
-        )
+        df_top = pd.DataFrame(columns=["hora_str", "tipo", "precio", "mwh"])
 
-    horas = [f"{h:02d}" for h in range(24)]
-
-    es_enee = "ENEE" in ag_clean.upper()
-    df_flex = pd.DataFrame()
-    if not df_tcp.empty and es_enee:
-        mask_flex = (
-            (df_tcp["tipo"] == "i")
-            & (df_tcp["tipo_contrato"] == "CNFFF")
-            & (df_tcp["tipo_oferta"] == "o.i. flexibilidad")
-        )
-        df_flex = df_tcp[mask_flex].copy()
-        df_tcp = df_tcp[~mask_flex].copy()
-
-    compras_cols = []
-    ventas_cols = []
+    contratos_map = {}
+    op_compra_mwh = {h: 0.0 for h in horas}
+    op_compra_monto = {h: 0.0 for h in horas}
+    op_venta_mwh = {h: 0.0 for h in horas}
+    op_venta_monto = {h: 0.0 for h in horas}
 
     if not df_tcp.empty:
-        df_tcp["contraparte"] = df_tcp["contraparte"].apply(_limpiar_str)
-        df_tcp["pm_cp"] = df_tcp["pm_cp"].apply(_limpiar_str)
-        df_tcp["pm_nac"] = df_tcp["pm_nac"].apply(_limpiar_str)
-
-        for tipo_tr, destino in [("r", compras_cols), ("i", ventas_cols)]:
-            sub = df_tcp[df_tcp["tipo"] == tipo_tr]
-            if sub.empty:
+        for _, r in df_tcp.iterrows():
+            h_raw = _limpiar_str(r.get("hora_str")).zfill(2)[:2]
+            hora = f"{h_raw}:00" if h_raw.isdigit() else "00:00"
+            if hora not in op_compra_mwh:
                 continue
-            pares = (
-                sub[["contraparte", "pm_cp", "pm_nac"]]
-                .drop_duplicates()
-                .sort_values(["contraparte", "pm_cp", "pm_nac"])
-            )
-            for _, par in pares.iterrows():
-                cp = par["contraparte"]
-                pm_cp = par["pm_cp"]
-                pm_nac = par["pm_nac"]
-                grp = (
-                    sub[
-                        (sub["contraparte"] == cp)
-                        & (sub["pm_cp"] == pm_cp)
-                        & (sub["pm_nac"] == pm_nac)
-                    ]
-                    .groupby("hora")["mwh"]
-                    .sum()
-                    .to_dict()
-                )
-                destino.append({
-                    "cp": cp,
-                    "nombre_cp": mapa_ag.get(cp) or cp,
-                    "pm_cp": pm_cp or "-",
-                    "pm_nac": pm_nac or "-",
-                    "valores": {h: float(grp.get(h, 0.0)) for h in horas},
-                })
 
-    op_compra_pm = ""
-    op_venta_pm = ""
-    op_compra_mwh = {h: 0.0 for h in horas}
-    op_compra_usd = {h: 0.0 for h in horas}
-    op_venta_mwh = {h: 0.0 for h in horas}
-    op_venta_usd = {h: 0.0 for h in horas}
+            tipo = _limpiar_str(r.get("tipo")).lower()
+            cp = _limpiar_str(r.get("contraparte")).upper() or "SIN_CP"
+            punto = _limpiar_str(r.get("punto"))
+            t_cont = _limpiar_str(r.get("tipo_contrato")).upper()
+            t_of = _limpiar_str(r.get("tipo_oferta")).lower()
+            mwh = float(r.get("mwh") or 0.0)
+
+            es_flex = es_enee and tipo == "i" and t_cont == "CNFFF" and t_of == "o.i. flexibilidad"
+            if es_flex:
+                op_venta_mwh[hora] += abs(mwh)
+                continue
+
+            if tipo not in ("r", "i"):
+                continue
+
+            clave = (tipo, cp, punto)
+            if clave not in contratos_map:
+                contratos_map[clave] = {
+                    "tipo": tipo,
+                    "contraparte": cp,
+                    "nombre_contraparte": mapa_ag.get(cp) or cp,
+                    "punto": punto,
+                    "valores": {hh: 0.0 for hh in horas},
+                }
+            contratos_map[clave]["valores"][hora] += mwh
 
     if not df_top.empty:
-        df_top["pm_nac"] = df_top["pm_nac"].apply(_limpiar_str)
-        for tipo_tr, dict_mwh, dict_usd, is_compra in [
-            ("r", op_compra_mwh, op_compra_usd, True),
-            ("i", op_venta_mwh, op_venta_usd, False),
-        ]:
-            sub_op = df_top[df_top["tipo"] == tipo_tr]
-            if not sub_op.empty:
-                pms = [p for p in sub_op["pm_nac"].unique().tolist() if p]
-                pm_txt = " / ".join(sorted(pms))
-                if is_compra:
-                    op_compra_pm = pm_txt
-                else:
-                    op_venta_pm = pm_txt
+        for _, r in df_top.iterrows():
+            h_raw = _limpiar_str(r.get("hora_str")).zfill(2)[:2]
+            hora = f"{h_raw}:00" if h_raw.isdigit() else "00:00"
+            if hora not in op_compra_mwh:
+                continue
 
-                for h, grp in sub_op.groupby("hora"):
-                    tot_m = float(grp["mwh"].sum())
-                    dict_mwh[h] = tot_m
-                    if tot_m > 1e-9:
-                        dict_usd[h] = float((grp["mwh"] * grp["precio"]).sum() / tot_m)
-                    else:
-                        dict_usd[h] = float(grp["precio"].mean())
+            tipo = _limpiar_str(r.get("tipo")).lower()
+            mwh = float(r.get("mwh") or 0.0)
+            precio = float(r.get("precio") or 0.0)
+            monto = mwh * precio
 
-    if not df_flex.empty:
-        for h, grp in df_flex.groupby("hora"):
-            op_venta_mwh[h] += float(grp["mwh"].abs().sum())
+            if tipo == "r":
+                op_compra_mwh[hora] += mwh
+                op_compra_monto[hora] += monto
+            elif tipo == "i":
+                op_venta_mwh[hora] += mwh
+                op_venta_monto[hora] += monto
+
+    compras_cont = sorted(
+        [v for k, v in contratos_map.items() if k[0] == "r"],
+        key=lambda x: (x["contraparte"], x["punto"]),
+    )
+    ventas_cont = sorted(
+        [v for k, v in contratos_map.items() if k[0] == "i"],
+        key=lambda x: (x["contraparte"], x["punto"]),
+    )
 
     filas_df = []
     for h in horas:
-        fila = {"Hora": f"{h}:00"}
-        tot_comp = 0.0
-        for idx, c_info in enumerate(compras_cols, 1):
-            val = c_info["valores"][h]
-            tot_comp += val
-            etiq = f"{c_info['cp']} ({c_info['pm_nac']})"
-            if etiq in fila:
-                etiq = f"{etiq} #{idx}"
-            fila[etiq] = val
-        if compras_cols:
-            fila["Total Compra (MWh)"] = tot_comp
+        fila = {"Hora": h}
+        for idx, c_item in enumerate(compras_cont, start=1):
+            etq = f"Comp. Cont. {idx} ({c_item['contraparte']}" + (
+                f"/{c_item['punto']}" if c_item["punto"] else ""
+            ) + ") [MWh]"
+            fila[etq] = c_item["valores"][h]
 
-        tot_vent = 0.0
-        for idx, v_info in enumerate(ventas_cols, 1):
-            val = v_info["valores"][h]
-            tot_vent += val
-            etiq = f"Venta {v_info['cp']} ({v_info['pm_nac']})"
-            if etiq in fila:
-                etiq = f"{etiq} #{idx}"
-            fila[etiq] = val
-        if ventas_cols:
-            fila["Total Venta (MWh)"] = tot_vent
+        for idx, v_item in enumerate(ventas_cont, start=1):
+            etq = f"Vent. Cont. {idx} ({v_item['contraparte']}" + (
+                f"/{v_item['punto']}" if v_item["punto"] else ""
+            ) + ") [MWh]"
+            fila[etq] = v_item["valores"][h]
 
         oc_m = op_compra_mwh[h]
-        oc_u = op_compra_usd[h]
-        ov_m = op_venta_mwh[h]
-        ov_u = op_venta_usd[h]
+        oc_tot = op_compra_monto[h]
+        oc_u = (oc_tot / oc_m) if oc_m > 1e-9 else 0.0
 
-        fila["Compras Op. (MWh)"] = oc_m
-        fila["Compras Op. (US$/MWh)"] = oc_u
-        fila["Compras Op. (Total US$)"] = oc_m * oc_u
-        fila["Ventas Op. (MWh)"] = ov_m
-        fila["Ventas Op. (US$/MWh)"] = ov_u
-        fila["Ventas Op. (Total US$)"] = ov_m * ov_u
+        ov_m = op_venta_mwh[h]
+        ov_tot = op_venta_monto[h]
+        ov_u = (ov_tot / ov_m) if ov_m > 1e-9 else 0.0
+
+        fila["Compra Op. (MWh)"] = oc_m
+        fila["Compra Op. (US$/MWh)"] = oc_u
+        fila["Compra Op. (Total US$)"] = oc_tot
+        fila["Venta Op. (MWh)"] = ov_m
+        fila["Venta Op. (US$/MWh)"] = ov_u
+        fila["Venta Op. (Total US$)"] = ov_tot
         filas_df.append(fila)
 
     df_resumen = pd.DataFrame(filas_df)
 
     return {
-        "fecha": fecha_clean,
-        "fecha_larga": formatear_fecha_larga_es(fecha_clean),
-        "codigo_agente": ag_clean,
-        "nombre_agente": mapa_ag.get(ag_clean) or ag_clean,
+        "fecha_iso": fecha_str,
+        "fecha_corta": _formatear_fecha_corta_es(fecha_str),
+        "fecha_larga": _formatear_fecha_larga_es(fecha_str),
+        "codigo_agente": ag_cod,
+        "nombre_agente": nombre_agente,
         "horas": horas,
-        "compras_cols": compras_cols,
-        "ventas_cols": ventas_cols,
-        "op_compra_pm": op_compra_pm,
-        "op_venta_pm": op_venta_pm,
+        "compras_cont": compras_cont,
+        "ventas_cont": ventas_cont,
         "op_compra_mwh": op_compra_mwh,
-        "op_compra_usd": op_compra_usd,
+        "op_compra_monto": op_compra_monto,
         "op_venta_mwh": op_venta_mwh,
-        "op_venta_usd": op_venta_usd,
+        "op_venta_monto": op_venta_monto,
         "df_resumen": df_resumen,
     }
-
-
-def _crear_logo_cnd_ajustado(ruta_logo, alto_objetivo=12 * mm, max_ancho=60 * mm):
-    if not ruta_logo or not os.path.exists(ruta_logo):
-        return ""
-    try:
-        ir = ImageReader(ruta_logo)
-        w_px, h_px = ir.getSize()
-        if w_px <= 0 or h_px <= 0:
-            return ""
-        escala = alto_objetivo / float(h_px)
-        w_pt = float(w_px) * escala
-        h_pt = alto_objetivo
-        if w_pt > max_ancho:
-            escala_w = max_ancho / w_pt
-            w_pt *= escala_w
-            h_pt *= escala_w
-        img = Image(ruta_logo, width=w_pt, height=h_pt)
-        img.hAlign = "LEFT"
-        return img
-    except Exception:
-        return ""
 
 
 def generar_pdf_diario_agente_cnd(
@@ -374,88 +338,82 @@ def generar_pdf_diario_agente_cnd(
     ruta_salida=None,
 ):
     """
-    Genera el PDF institucional 'INFORME DE TRANSACCIONES REGIONALES' diario por agente
-    con anchos compactos y punto de medida del agente nacional.
+    Genera el PDF institucional diario por agente (00:00 a 23:00),
+    estandarizando todas las cantidades de energía (MWh) a 3 cifras decimales.
     """
     datos = construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente)
-    ag_clean = datos["codigo_agente"]
-    fecha_clean = datos["fecha"]
+    fecha_str = datos["fecha_iso"]
+    ag_cod = datos["codigo_agente"]
+    nombre_ag = datos["nombre_agente"]
 
     if not ruta_salida:
-        ruta_salida = f"Informe_Transacciones_Regionales_{ag_clean}_{fecha_clean.replace('-', '')}.pdf"
+        fecha_compacta = fecha_str.replace("-", "")
+        ruta_salida = f"Informe_Diario_{ag_cod}_{fecha_compacta}.pdf"
 
-    compras_cols = datos["compras_cols"]
-    ventas_cols = datos["ventas_cols"]
-    n_comp = len(compras_cols)
-    n_vent = len(ventas_cols)
-
-    total_cols = 1 + (n_comp + 1 if n_comp > 0 else 0) + (n_vent + 1 if n_vent > 0 else 0) + 6
-    usar_landscape = total_cols > 7
-    pagesize = landscape(letter) if usar_landscape else letter
-
+    pagesize = landscape(letter)
     doc = SimpleDocTemplate(
         ruta_salida,
         pagesize=pagesize,
-        leftMargin=6.5 * mm,
-        rightMargin=6.5 * mm,
-        topMargin=6.5 * mm,
-        bottomMargin=6.5 * mm,
+        leftMargin=6 * mm,
+        rightMargin=6 * mm,
+        topMargin=6 * mm,
+        bottomMargin=6 * mm,
     )
     ancho_util = doc.width
 
     st_titulo = ParagraphStyle(
-        "TituloCND",
+        "TituloDiarioCND",
         fontName="Helvetica-Bold",
-        fontSize=10,
-        leading=12,
+        fontSize=10.0,
+        leading=12.0,
         alignment=TA_CENTER,
     )
     st_subtitulo = ParagraphStyle(
-        "SubtituloCND",
+        "SubtituloDiarioCND",
         fontName="Helvetica-Bold",
         fontSize=8.5,
         leading=10.5,
         alignment=TA_CENTER,
     )
     st_fecha = ParagraphStyle(
-        "FechaCND",
+        "FechaDiarioCND",
         fontName="Helvetica-Bold",
-        fontSize=8.0,
+        fontSize=8.2,
         leading=10.0,
         alignment=TA_CENTER,
     )
     st_hdr = ParagraphStyle(
-        "HdrTabla",
+        "HdrDiarioCND",
         fontName="Helvetica-Bold",
-        fontSize=6.1,
-        leading=7.3,
-        alignment=TA_CENTER,
-    )
-    st_hdr_small = ParagraphStyle(
-        "HdrTablaSmall",
-        fontName="Helvetica-Bold",
-        fontSize=5.7,
+        fontSize=5.8,
         leading=6.8,
         alignment=TA_CENTER,
     )
+    st_hdr_small = ParagraphStyle(
+        "HdrDiarioSmallCND",
+        fontName="Helvetica-Bold",
+        fontSize=5.2,
+        leading=6.2,
+        alignment=TA_CENTER,
+    )
     st_firma = ParagraphStyle(
-        "FirmaCND",
+        "FirmaDiarioCND",
         fontName="Helvetica",
-        fontSize=7.8,
-        leading=9.5,
+        fontSize=7.5,
+        leading=9.2,
         alignment=TA_CENTER,
     )
 
     elementos = []
 
-    logo_obj = _crear_logo_cnd_ajustado(ruta_logo, alto_objetivo=12 * mm, max_ancho=60 * mm)
-    col_logo_w = 64 * mm
+    logo_obj = _crear_logo_cnd_ajustado(ruta_logo, alto_objetivo=11.5 * mm, max_ancho=58 * mm)
+    col_logo_w = 62 * mm
     col_tit_w = ancho_util - col_logo_w
 
     bloque_titulos = [
-        Paragraph("INFORME DE TRANSACCIONES REGIONALES", st_titulo),
-        Paragraph(f"AGENTE {ag_clean}", st_subtitulo),
-        Paragraph(datos["fecha_larga"], st_fecha),
+        Paragraph("INFORME DIARIO DE TRANSACCIONES REGIONALES POR AGENTE", st_titulo),
+        Paragraph(f"AGENTE: {ag_cod} - {nombre_ag}", st_subtitulo),
+        Paragraph(f"Fecha de Operación: {datos['fecha_larga']}", st_fecha),
     ]
     tbl_encabezado = Table(
         [[logo_obj, bloque_titulos]],
@@ -469,223 +427,166 @@ def generar_pdf_diario_agente_cnd(
             ("LEFTPADDING", (0, 0), (-1, -1), 0),
             ("RIGHTPADDING", (0, 0), (-1, -1), 0),
             ("TOPPADDING", (0, 0), (-1, -1), 0),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
         ])
     )
     elementos.append(tbl_encabezado)
-    elementos.append(Spacer(1, 1.8 * mm))
+    elementos.append(Spacer(1, 2 * mm))
 
-    mostrar_bloque_compra = n_comp > 0 or (n_comp == 0 and n_vent == 0)
-    cols_bloque_venta = n_vent
-
-    # Pesos relativos de ancho para evitar columnas innecesariamente anchas
-    pesos_columnas = [0.75]
+    compras_cont = datos["compras_cont"]
+    ventas_cont = datos["ventas_cont"]
+    n_comp = len(compras_cont)
+    n_vent = len(ventas_cont)
 
     fila0 = [Paragraph("HORA", st_hdr)]
     fila1 = [""]
     fila2 = [""]
     fila3 = [""]
-    fila4 = [""]
-    fila5 = [""]
-
-    spans = [("SPAN", (0, 0), (0, 5))]
+    spans = [("SPAN", (0, 0), (0, 3))]
+    pesos = [0.95]
     col_idx = 1
 
-    if mostrar_bloque_compra:
-        if n_comp > 0:
-            for c_info in compras_cols:
-                fila0.append(Paragraph(c_info["nombre_cp"], st_hdr))
-                fila1.append(Paragraph(c_info["cp"], st_hdr))
-                fila2.append(Paragraph("Compra de Energía (MWh)", st_hdr_small))
-                fila3.append(Paragraph("Punto Medida Contraparte /<br/>Punto de Medida Agente Nacional", st_hdr_small))
-                fila4.append(Paragraph(f"{c_info['pm_cp']}<br/>{c_info['pm_nac']}", st_hdr_small))
-                fila5.append("")
-                spans.append(("SPAN", (col_idx, 4), (col_idx, 5)))
-                pesos_columnas.append(1.18)
-                col_idx += 1
-        else:
-            fila0.append(Paragraph("SIN CONTRATOS", st_hdr))
-            fila1.append(Paragraph("-", st_hdr))
-            fila2.append(Paragraph("Compra de Energía (MWh)", st_hdr_small))
-            fila3.append(Paragraph("Punto de Medida Agente Nacional", st_hdr_small))
-            fila4.append(Paragraph("-", st_hdr_small))
-            fila5.append("")
-            spans.append(("SPAN", (col_idx, 4), (col_idx, 5)))
-            pesos_columnas.append(1.10)
+    if n_comp > 0:
+        fila0.extend([Paragraph("COMPRAS CONTRATOS (MWh)", st_hdr)] + [""] * (n_comp - 1))
+        fila1.extend([""] * n_comp)
+        spans.append(("SPAN", (col_idx, 0), (col_idx + n_comp - 1, 0)))
+        spans.append(("SPAN", (col_idx, 1), (col_idx + n_comp - 1, 1)))
+        for c_item in compras_cont:
+            etq_c = c_item["contraparte"] + (f"\n{c_item['punto']}" if c_item["punto"] else "")
+            fila2.append(Paragraph(etq_c, st_hdr_small))
+            fila3.append("")
+            spans.append(("SPAN", (col_idx, 2), (col_idx, 3)))
+            pesos.append(1.15)
             col_idx += 1
 
-        fila0.append(Paragraph("Total Compra de Energía (MWh)", st_hdr))
-        fila1.append("")
-        fila2.append("")
-        fila3.append("")
-        fila4.append("")
-        fila5.append("")
-        spans.append(("SPAN", (col_idx, 0), (col_idx, 5)))
-        pesos_columnas.append(1.00)
-        col_idx += 1
-
-    if cols_bloque_venta > 0:
-        for v_info in ventas_cols:
-            fila0.append(Paragraph(v_info["nombre_cp"], st_hdr))
-            fila1.append(Paragraph(v_info["cp"], st_hdr))
-            fila2.append(Paragraph("Venta de Energía (MWh)", st_hdr_small))
-            fila3.append(Paragraph("Punto Medida Contraparte /<br/>Punto de Medida Agente Nacional", st_hdr_small))
-            fila4.append(Paragraph(f"{v_info['pm_cp']}<br/>{v_info['pm_nac']}", st_hdr_small))
-            fila5.append("")
-            spans.append(("SPAN", (col_idx, 4), (col_idx, 5)))
-            pesos_columnas.append(1.18)
+    if n_vent > 0:
+        fila0.extend([Paragraph("VENTAS CONTRATOS (MWh)", st_hdr)] + [""] * (n_vent - 1))
+        fila1.extend([""] * n_vent)
+        spans.append(("SPAN", (col_idx, 0), (col_idx + n_vent - 1, 0)))
+        spans.append(("SPAN", (col_idx, 1), (col_idx + n_vent - 1, 1)))
+        for v_item in ventas_cont:
+            etq_v = v_item["contraparte"] + (f"\n{v_item['punto']}" if v_item["punto"] else "")
+            fila2.append(Paragraph(etq_v, st_hdr_small))
+            fila3.append("")
+            spans.append(("SPAN", (col_idx, 2), (col_idx, 3)))
+            pesos.append(1.15)
             col_idx += 1
 
-        fila0.append(Paragraph("Total Venta de Energía (MWh)", st_hdr))
-        fila1.append("")
-        fila2.append("")
-        fila3.append("")
-        fila4.append("")
-        fila5.append("")
-        spans.append(("SPAN", (col_idx, 0), (col_idx, 5)))
-        pesos_columnas.append(1.00)
-        col_idx += 1
-
-    c_op_comp_ini = col_idx
-    fila0.extend([Paragraph("COMPRAS OPORTUNIDAD", st_hdr), "", ""])
-    fila1.extend(["", "", ""])
-    fila2.extend(["", "", ""])
-    fila3.extend([Paragraph("Punto de Medida Agente Nacional", st_hdr_small), "", ""])
-    fila4.extend([Paragraph(datos["op_compra_pm"] or "-", st_hdr_small), "", ""])
-    fila5.extend([
+    fila0.extend([Paragraph("TRANSACCIONES DE OPORTUNIDAD", st_hdr)] + [""] * 5)
+    fila1.extend([
+        Paragraph("COMPRAS OPORTUNIDAD", st_hdr_small),
+        "",
+        "",
+        Paragraph("VENTAS OPORTUNIDAD", st_hdr_small),
+        "",
+        "",
+    ])
+    fila2.extend([
+        Paragraph("MWh", st_hdr_small),
+        Paragraph("US$/MWh", st_hdr_small),
+        Paragraph("Total US$", st_hdr_small),
         Paragraph("MWh", st_hdr_small),
         Paragraph("US$/MWh", st_hdr_small),
         Paragraph("Total US$", st_hdr_small),
     ])
-    spans.append(("SPAN", (c_op_comp_ini, 0), (c_op_comp_ini + 2, 2)))
-    spans.append(("SPAN", (c_op_comp_ini, 3), (c_op_comp_ini + 2, 3)))
-    spans.append(("SPAN", (c_op_comp_ini, 4), (c_op_comp_ini + 2, 4)))
-    pesos_columnas.extend([0.85, 0.85, 0.95])
-    col_idx += 3
+    fila3.extend([""] * 6)
 
-    c_op_vent_ini = col_idx
-    fila0.extend([Paragraph("VENTAS OPORTUNIDAD", st_hdr), "", ""])
-    fila1.extend(["", "", ""])
-    fila2.extend(["", "", ""])
-    fila3.extend([Paragraph("Punto de Medida Agente Nacional", st_hdr_small), "", ""])
-    fila4.extend([Paragraph(datos["op_venta_pm"] or "-", st_hdr_small), "", ""])
-    fila5.extend([
-        Paragraph("MWh", st_hdr_small),
-        Paragraph("US$/MWh", st_hdr_small),
-        Paragraph("Total US$", st_hdr_small),
-    ])
-    spans.append(("SPAN", (c_op_vent_ini, 0), (c_op_vent_ini + 2, 2)))
-    spans.append(("SPAN", (c_op_vent_ini, 3), (c_op_vent_ini + 2, 3)))
-    spans.append(("SPAN", (c_op_vent_ini, 4), (c_op_vent_ini + 2, 4)))
-    pesos_columnas.extend([0.85, 0.85, 0.95])
-    col_idx += 3
+    spans.append(("SPAN", (col_idx, 0), (col_idx + 5, 0)))
+    spans.append(("SPAN", (col_idx, 1), (col_idx + 2, 1)))
+    spans.append(("SPAN", (col_idx + 3, 1), (col_idx + 5, 1)))
+    for k in range(6):
+        spans.append(("SPAN", (col_idx + k, 2), (col_idx + k, 3)))
 
-    data_tabla = [fila0, fila1, fila2, fila3, fila4, fila5]
+    pesos.extend([1.05, 0.95, 1.15, 1.05, 0.95, 1.15])
 
-    totales_comp_cols = [0.0] * max(n_comp, 1)
-    totales_vent_cols = [0.0] * n_vent
-    tot_op_comp_mwh = 0.0
-    tot_op_comp_monto = 0.0
-    tot_op_vent_mwh = 0.0
-    tot_op_vent_monto = 0.0
+    data_tabla = [fila0, fila1, fila2, fila3]
+
+    tot_comp_vals = [0.0] * n_comp
+    tot_vent_vals = [0.0] * n_vent
+    tot_oc_mwh = 0.0
+    tot_oc_monto = 0.0
+    tot_ov_mwh = 0.0
+    tot_ov_monto = 0.0
 
     for h in datos["horas"]:
-        fila_h = [f"{h}:00"]
-        if mostrar_bloque_compra:
-            if n_comp > 0:
-                suma_h_comp = 0.0
-                for idx, c_info in enumerate(compras_cols):
-                    v = c_info["valores"][h]
-                    totales_comp_cols[idx] += v
-                    suma_h_comp += v
-                    fila_h.append(f"{v:,.3f}")
-                fila_h.append(f"{suma_h_comp:,.3f}")
-            else:
-                fila_h.extend(["0.000", "0.000"])
+        fila_h = [h]
 
-        if cols_bloque_venta > 0:
-            suma_h_vent = 0.0
-            for idx, v_info in enumerate(ventas_cols):
-                v = v_info["valores"][h]
-                totales_vent_cols[idx] += v
-                suma_h_vent += v
-                fila_h.append(f"{v:,.3f}")
-            fila_h.append(f"{suma_h_vent:,.3f}")
+        for idx_c, c_item in enumerate(compras_cont):
+            val_c = float(c_item["valores"][h] or 0.0)
+            tot_comp_vals[idx_c] += val_c
+            fila_h.append(f"{val_c:,.3f}")
 
-        oc_m = datos["op_compra_mwh"][h]
-        oc_u = datos["op_compra_usd"][h]
-        oc_tot = oc_m * oc_u
+        for idx_v, v_item in enumerate(ventas_cont):
+            val_v = float(v_item["valores"][h] or 0.0)
+            tot_vent_vals[idx_v] += val_v
+            fila_h.append(f"{val_v:,.3f}")
 
-        ov_m = datos["op_venta_mwh"][h]
-        ov_u = datos["op_venta_usd"][h]
-        ov_tot = ov_m * ov_u
+        oc_m = float(datos["op_compra_mwh"][h] or 0.0)
+        oc_tot = float(datos["op_compra_monto"][h] or 0.0)
+        oc_u = (oc_tot / oc_m) if oc_m > 1e-9 else 0.0
 
-        tot_op_comp_mwh += oc_m
-        tot_op_comp_monto += oc_tot
-        tot_op_vent_mwh += ov_m
-        tot_op_vent_monto += ov_tot
+        ov_m = float(datos["op_venta_mwh"][h] or 0.0)
+        ov_tot = float(datos["op_venta_monto"][h] or 0.0)
+        ov_u = (ov_tot / ov_m) if ov_m > 1e-9 else 0.0
+
+        tot_oc_mwh += oc_m
+        tot_oc_monto += oc_tot
+        tot_ov_mwh += ov_m
+        tot_ov_monto += ov_tot
 
         fila_h.extend([
-            f"{oc_m:,.2f}",
+            f"{oc_m:,.3f}",
             f"{oc_u:,.2f}",
             f"{oc_tot:,.2f}",
-            f"{ov_m:,.2f}",
+            f"{ov_m:,.3f}",
             f"{ov_u:,.2f}",
             f"{ov_tot:,.2f}",
         ])
         data_tabla.append(fila_h)
 
+    prom_oc = (tot_oc_monto / tot_oc_mwh) if tot_oc_mwh > 1e-9 else 0.0
+    prom_ov = (tot_ov_monto / tot_ov_mwh) if tot_ov_mwh > 1e-9 else 0.0
+
     fila_tot = ["TOTAL"]
-    if mostrar_bloque_compra:
-        if n_comp > 0:
-            for t_c in totales_comp_cols:
-                fila_tot.append(f"{t_c:,.3f}")
-            fila_tot.append(f"{sum(totales_comp_cols):,.3f}")
-        else:
-            fila_tot.extend(["0.000", "0.000"])
-
-    if cols_bloque_venta > 0:
-        for t_v in totales_vent_cols:
-            fila_tot.append(f"{t_v:,.3f}")
-        fila_tot.append(f"{sum(totales_vent_cols):,.3f}")
-
-    prom_pond_comp = (tot_op_comp_monto / tot_op_comp_mwh) if tot_op_comp_mwh > 1e-9 else 0.0
-    prom_pond_vent = (tot_op_vent_monto / tot_op_vent_mwh) if tot_op_vent_mwh > 1e-9 else 0.0
+    for vc in tot_comp_vals:
+        fila_tot.append(f"{vc:,.3f}")
+    for vv in tot_vent_vals:
+        fila_tot.append(f"{vv:,.3f}")
     fila_tot.extend([
-        f"{tot_op_comp_mwh:,.2f}",
-        f"{prom_pond_comp:,.2f}",
-        f"{tot_op_comp_monto:,.2f}",
-        f"{tot_op_vent_mwh:,.2f}",
-        f"{prom_pond_vent:,.2f}",
-        f"{tot_op_vent_monto:,.2f}",
+        f"{tot_oc_mwh:,.3f}",
+        f"{prom_oc:,.2f}",
+        f"{tot_oc_monto:,.2f}",
+        f"{tot_ov_mwh:,.3f}",
+        f"{prom_ov:,.2f}",
+        f"{tot_ov_monto:,.2f}",
     ])
     data_tabla.append(fila_tot)
 
-    suma_pesos = sum(pesos_columnas) or 1.0
-    col_widths = [ancho_util * (p / suma_pesos) for p in pesos_columnas]
+    suma_pesos = sum(pesos) or 1.0
+    col_widths = [ancho_util * (p / suma_pesos) for p in pesos]
 
-    tabla = Table(data_tabla, colWidths=col_widths, repeatRows=6)
+    tabla = Table(data_tabla, colWidths=col_widths, repeatRows=4)
 
     estilo = [
-        ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
-        ("BOX", (0, 0), (-1, -1), 1.0, colors.black),
-        ("BOX", (0, 0), (-1, 5), 1.0, colors.black),
-        ("FONTNAME", (0, 0), (-1, 5), "Helvetica-Bold"),
-        ("FONTNAME", (0, 6), (-1, -2), "Helvetica"),
+        ("GRID", (0, 0), (-1, -1), 0.45, colors.black),
+        ("BOX", (0, 0), (-1, -1), 0.9, colors.black),
+        ("BOX", (0, 0), (-1, 3), 0.9, colors.black),
+        ("FONTNAME", (0, 0), (-1, 3), "Helvetica-Bold"),
+        ("FONTNAME", (0, 4), (-1, -2), "Helvetica"),
         ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
-        ("FONTSIZE", (0, 6), (-1, -1), 6.2),
-        ("ALIGN", (0, 0), (-1, 5), "CENTER"),
+        ("FONTSIZE", (0, 4), (-1, -1), 5.6),
+        ("ALIGN", (0, 0), (-1, 3), "CENTER"),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("ALIGN", (0, 6), (0, -1), "CENTER"),
-        ("ALIGN", (1, 6), (-1, -1), "RIGHT"),
-        ("BACKGROUND", (0, 0), (-1, 5), colors.HexColor("#F8FAFC")),
+        ("ALIGN", (0, 4), (0, -1), "CENTER"),
+        ("ALIGN", (1, 4), (-1, -1), "RIGHT"),
+        ("BACKGROUND", (0, 0), (-1, 3), colors.HexColor("#F8FAFC")),
         ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#EEF2F6")),
-        ("TOPPADDING", (0, 0), (-1, 5), 1.1),
-        ("BOTTOMPADDING", (0, 0), (-1, 5), 1.1),
-        ("TOPPADDING", (0, 6), (-1, -1), 1.0),
-        ("BOTTOMPADDING", (0, 6), (-1, -1), 1.0),
-        ("LEFTPADDING", (0, 0), (-1, -1), 1.4),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 1.4),
+        ("TOPPADDING", (0, 0), (-1, 3), 1.0),
+        ("BOTTOMPADDING", (0, 0), (-1, 3), 1.0),
+        ("TOPPADDING", (0, 4), (-1, -1), 0.8),
+        ("BOTTOMPADDING", (0, 4), (-1, -1), 0.8),
+        ("LEFTPADDING", (0, 0), (-1, -1), 1.2),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 1.2),
     ]
     estilo.extend(spans)
     tabla.setStyle(TableStyle(estilo))
