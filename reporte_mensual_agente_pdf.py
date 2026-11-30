@@ -1,6 +1,7 @@
 import os
 import re
 import calendar
+import unicodedata
 from datetime import datetime
 import pandas as pd
 
@@ -57,6 +58,13 @@ MESES_LARGO_ES = {
 }
 
 
+def _sin_tildes(texto):
+    if not texto:
+        return ""
+    norm = unicodedata.normalize("NFKD", str(texto))
+    return "".join(ch for ch in norm if not unicodedata.combining(ch))
+
+
 def _limpiar_str(val):
     if val is None or pd.isna(val):
         return ""
@@ -69,8 +77,8 @@ def _limpiar_str(val):
 
 
 def _variantes_nodo_estricto(codigo):
-    """Variantes normalizadas de un nodo/punto sin promediar distintos nodos."""
-    c = _limpiar_str(codigo).upper()
+    """Variantes normalizadas (sin tildes) de un nodo/punto sin promediar distintos nodos."""
+    c = _sin_tildes(_limpiar_str(codigo)).upper()
     if not c:
         return []
     variantes = [c]
@@ -85,9 +93,9 @@ def _variantes_nodo_estricto(codigo):
 
 def _resolver_nodo_objetivo(tipo, contraparte, punto, mapa_asociaciones):
     """Resuelve el nodo de oferta asociado a un registro de contrato."""
-    t_low = _limpiar_str(tipo).lower()
-    cp = _limpiar_str(contraparte).upper()
-    pto = _limpiar_str(punto).upper()
+    t_low = _sin_tildes(_limpiar_str(tipo)).lower()
+    cp = _sin_tildes(_limpiar_str(contraparte)).upper()
+    pto = _sin_tildes(_limpiar_str(punto)).upper()
 
     candidatos = [
         f"{t_low}|{cp}|{pto}".upper(),
@@ -98,7 +106,7 @@ def _resolver_nodo_objetivo(tipo, contraparte, punto, mapa_asociaciones):
     if isinstance(mapa_asociaciones, dict):
         for k in candidatos:
             if k and k in mapa_asociaciones and mapa_asociaciones[k]:
-                return _limpiar_str(mapa_asociaciones[k]).upper()
+                return _sin_tildes(_limpiar_str(mapa_asociaciones[k])).upper()
     return pto
 
 
@@ -190,7 +198,7 @@ def _indexar_ofertas_mensual(por_fh_raw, por_h_raw):
                 val = float(pr or 0.0)
             except Exception:
                 continue
-            nodo_u = _limpiar_str(nodo).upper()
+            nodo_u = _sin_tildes(_limpiar_str(nodo)).upper()
             f_clean = _limpiar_str(f_op)[:10]
             h_clean = _limpiar_str(h_str)
             if len(h_clean) == 2 and h_clean.isdigit():
@@ -207,7 +215,7 @@ def _indexar_ofertas_mensual(por_fh_raw, por_h_raw):
                 val = float(pr or 0.0)
             except Exception:
                 continue
-            nodo_u = _limpiar_str(nodo).upper()
+            nodo_u = _sin_tildes(_limpiar_str(nodo)).upper()
             h_clean = _limpiar_str(h_str)
             if len(h_clean) == 2 and h_clean.isdigit():
                 h_clean = f"{h_clean}:00"
