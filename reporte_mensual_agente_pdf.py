@@ -21,7 +21,10 @@ from reportlab.lib.utils import ImageReader
 
 from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres
 from catalogo_oficial_mer import DIRECTORIO_AGENTES_MER
-from ofertas_mer import obtener_mapa_precios_ofertas
+from ofertas_mer import (
+    obtener_mapa_precios_ofertas,
+    obtener_mapa_asociaciones_ofertas,
+)
 
 MESES_CORTO_ES = {
     1: "Ene",
@@ -65,8 +68,8 @@ def _limpiar_str(val):
     return s
 
 
-def _variantes_nodo(codigo):
-    """Genera variantes normalizadas de un nodo/punto para facilitar el cruce con ofertas."""
+def _variantes_nodo_estricto(codigo):
+    """Variantes normalizadas de un nodo/punto sin promediar distintos nodos."""
     c = _limpiar_str(codigo).upper()
     if not c:
         return []
@@ -74,18 +77,29 @@ def _variantes_nodo(codigo):
     sin_sep = re.sub(r"[^A-Z0-9]", "", c)
     if sin_sep and sin_sep not in variantes:
         variantes.append(sin_sep)
-    con_guion_bajo = re.sub(r"[^A-Z0-9]+", "_", c).strip("_")
-    if con_guion_bajo and con_guion_bajo not in variantes:
-        variantes.append(con_guion_bajo)
-    if "_" in c:
-        partes = [p for p in c.split("_") if p]
-        if partes and partes[-1] not in variantes:
-            variantes.append(partes[-1])
-        if len(partes) >= 2:
-            cola = "_".join(partes[1:])
-            if cola not in variantes:
-                variantes.append(cola)
+    con_guion = re.sub(r"[^A-Z0-9]+", "_", c).strip("_")
+    if con_guion and con_guion not in variantes:
+        variantes.append(con_guion)
     return variantes
+
+
+def _resolver_nodo_objetivo(tipo, contraparte, punto, mapa_asociaciones):
+    """Resuelve el nodo de oferta asociado a un registro de contrato."""
+    t_low = _limpiar_str(tipo).lower()
+    cp = _limpiar_str(contraparte).upper()
+    pto = _limpiar_str(punto).upper()
+
+    candidatos = [
+        f"{t_low}|{cp}|{pto}".upper(),
+        f"{cp}|{pto}".upper(),
+        pto,
+        cp,
+    ]
+    if isinstance(mapa_asociaciones, dict):
+        for k in candidatos:
+            if k and k in mapa_asociaciones and mapa_asociaciones[k]:
+                return _limpiar_str(mapa_asociaciones[k]).upper()
+    return pto
 
 
 def _asegurar_columnas_mensual(conn):
@@ -166,14 +180,9 @@ def _obtener_mapa_agentes(conn):
 
 
 def _indexar_ofertas_mensual(por_fh_raw, por_h_raw):
-    """Expande los diccionarios de ofertas y construye promedios horarios y diarios de respaldo."""
+    """Indexa ofertas por variante de nodo sin calcular promedios entre nodos distintos."""
     por_fh = {}
     por_h = {}
-    agrup_n = {}
-    agrup_fh_global = {}
-    agrup_f_global = {}
-    agrup_h_global = {}
-    agrup_global = []
 
     if isinstance(por_fh_raw, dict):
         for (nodo, f_op, h_str), pr in por_fh_raw.items():
@@ -186,21 +195,11 @@ def _indexar_ofertas_mensual(por_fh_raw, por_h_raw):
             h_clean = _limpiar_str(h_str)
             if len(h_clean) == 2 and h_clean.isdigit():
                 h_clean = f"{h_clean}:00"
-
-            if f_clean and h_clean:
-                agrup_fh_global.setdefault((f_clean, h_clean), []).append(val)
-            if f_clean:
-                agrup_f_global.setdefault(f_clean, []).append(val)
-            if h_clean:
-                agrup_h_global.setdefault(h_clean, []).append(val)
-            agrup_global.append(val)
-
-            for var in _variantes_nodo(nodo_u):
+            for var in _variantes_nodo_estricto(nodo_u):
                 if f_clean and h_clean:
                     por_fh[(var, f_clean, h_clean)] = val
-                if h_clean:
+                if h_clean and (var, h_clean) not in por_h:
                     por_h[(var, h_clean)] = val
-                agrup_n.setdefault(var, []).append(val)
 
     if isinstance(por_h_raw, dict):
         for (nodo, h_str), pr in por_h_raw.items():
@@ -212,25 +211,11 @@ def _indexar_ofertas_mensual(por_fh_raw, por_h_raw):
             h_clean = _limpiar_str(h_str)
             if len(h_clean) == 2 and h_clean.isdigit():
                 h_clean = f"{h_clean}:00"
-
-            if h_clean:
-                agrup_h_global.setdefault(h_clean, []).append(val)
-            agrup_global.append(val)
-
-            for var in _variantes_nodo(nodo_u):
+            for var in _variantes_nodo_estricto(nodo_u):
                 if h_clean and (var, h_clean) not in por_h:
                     por_h[(var, h_clean)] = val
-                agrup_n.setdefault(var, []).append(val)
 
-    return {
-        "por_fh": por_fh,
-        "por_h": por_h,
-        "por_n": {n: (sum(vals) / len(vals)) for n, vals in agrup_n.items() if vals},
-        "global_fh": {k: (sum(v) / len(v)) for k, v in agrup_fh_global.items() if v},
-        "global_f": {k: (sum(v) / len(v)) for k, v in agrup_f_global.items() if v},
-        "global_h": {k: (sum(v) / len(v)) for k, v in agrup_h_global.items() if v},
-        "global_prom": (sum(agrup_global) / len(agrup_global)) if agrup_global else 0.0,
-    }
+    return {"por_fh": por_fh, "por_h": por_h}
 
 
 def _obtener_mapa_precios_ofertas_mensual(conn, f_ini, f_fin):
@@ -251,46 +236,26 @@ def _obtener_mapa_precios_ofertas_mensual(conn, f_ini, f_fin):
     return _indexar_ofertas_mensual(por_fh_raw, por_h_raw)
 
 
-def _resolver_precio_registro_mensual(punto, fecha_str, hora_str, mapa_ofertas):
-    """Resuelve el precio en US$/MWh para un registro diario/horario del mes."""
+def _resolver_precio_registro_mensual(tipo, contraparte, punto, fecha_str, hora_str, mapa_ofertas, mapa_asociaciones):
+    """Resuelve el precio en US$/MWh para un registro diario/horario usando el nodo asociado."""
     h_raw = str(hora_str or "00").replace(":00", "").strip().zfill(2)[:2]
     h_full = f"{h_raw}:00"
-    vars_pto = _variantes_nodo(punto)
+    nodo_obj = _resolver_nodo_objetivo(tipo, contraparte, punto, mapa_asociaciones)
+    vars_nodo = _variantes_nodo_estricto(nodo_obj)
 
     p_fh = mapa_ofertas.get("por_fh") or {}
     p_h = mapa_ofertas.get("por_h") or {}
-    p_n = mapa_ofertas.get("por_n") or {}
-    g_fh = mapa_ofertas.get("global_fh") or {}
-    g_f = mapa_ofertas.get("global_f") or {}
-    g_h = mapa_ofertas.get("global_h") or {}
-    g_prom = float(mapa_ofertas.get("global_prom") or 0.0)
 
-    for v in vars_pto:
+    for v in vars_nodo:
         if fecha_str and h_raw and (v, fecha_str, h_full) in p_fh:
             return float(p_fh[(v, fecha_str, h_full)] or 0.0)
         if fecha_str and h_raw and (v, fecha_str, h_raw) in p_fh:
             return float(p_fh[(v, fecha_str, h_raw)] or 0.0)
-    for v in vars_pto:
+    for v in vars_nodo:
         if h_raw and (v, h_full) in p_h:
             return float(p_h[(v, h_full)] or 0.0)
         if h_raw and (v, h_raw) in p_h:
             return float(p_h[(v, h_raw)] or 0.0)
-    for v in vars_pto:
-        if v in p_n:
-            return float(p_n[v] or 0.0)
-
-    if fecha_str and h_raw and (fecha_str, h_full) in g_fh:
-        return float(g_fh[(fecha_str, h_full)] or 0.0)
-    if fecha_str and h_raw and (fecha_str, h_raw) in g_fh:
-        return float(g_fh[(fecha_str, h_raw)] or 0.0)
-    if fecha_str and fecha_str in g_f:
-        return float(g_f[fecha_str] or 0.0)
-    if h_raw and h_full in g_h:
-        return float(g_h[h_full] or 0.0)
-    if h_raw and h_raw in g_h:
-        return float(g_h[h_raw] or 0.0)
-    if g_prom > 0.0:
-        return g_prom
 
     return 0.0
 
@@ -343,6 +308,7 @@ def construir_datos_mensuales_agente(conn, anio, mes, codigo_agente):
     f_fin = fechas_iso[-1]
 
     mapa_ofertas = _obtener_mapa_precios_ofertas_mensual(conn, f_ini, f_fin)
+    mapa_asociaciones = obtener_mapa_asociaciones_ofertas(conn)
 
     try:
         df_tcp = ejecutar_consulta_df(
@@ -438,11 +404,20 @@ def construir_datos_mensuales_agente(conn, anio, mes, codigo_agente):
                     "contraparte": cp,
                     "nombre_contraparte": mapa_ag.get(cp) or cp,
                     "punto": punto,
+                    "nodo_oferta": _resolver_nodo_objetivo(tipo, cp, punto, mapa_asociaciones),
                     "valores": {ff: 0.0 for ff in fechas_iso},
                     "montos": {ff: 0.0 for ff in fechas_iso},
                 }
 
-            pr_reg = _resolver_precio_registro_mensual(punto, f_str, h_raw, mapa_ofertas)
+            pr_reg = _resolver_precio_registro_mensual(
+                tipo=tipo,
+                contraparte=cp,
+                punto=punto,
+                fecha_str=f_str,
+                hora_str=h_raw,
+                mapa_ofertas=mapa_ofertas,
+                mapa_asociaciones=mapa_asociaciones,
+            )
             contratos_map[clave]["valores"][f_str] += mwh
             contratos_map[clave]["montos"][f_str] += mwh * pr_reg
 
