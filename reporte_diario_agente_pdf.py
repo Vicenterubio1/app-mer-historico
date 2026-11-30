@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import datetime
 import pandas as pd
 
@@ -19,6 +20,7 @@ from reportlab.lib.utils import ImageReader
 
 from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres
 from catalogo_oficial_mer import DIRECTORIO_AGENTES_MER
+from ofertas_mer import obtener_mapa_precios_ofertas
 
 MESES_CORTO_ES = {
     1: "Ene",
@@ -60,6 +62,30 @@ def _limpiar_str(val):
     if s.endswith(".0"):
         s = s[:-2]
     return s
+
+
+def _variantes_nodo(codigo):
+    """Genera variantes normalizadas de un nodo/punto para facilitar el cruce con ofertas."""
+    c = _limpiar_str(codigo).upper()
+    if not c:
+        return []
+    variantes = [c]
+    sin_sep = re.sub(r"[^A-Z0-9]", "", c)
+    if sin_sep and sin_sep not in variantes:
+        variantes.append(sin_sep)
+    con_guion_bajo = re.sub(r"[^A-Z0-9]+", "_", c).strip("_")
+    if con_guion_bajo and con_guion_bajo not in variantes:
+        variantes.append(con_guion_bajo)
+    # Si tiene formato tipo 3_3183_012 o similar, también probar último segmento o sin prefijo
+    if "_" in c:
+        partes = [p for p in c.split("_") if p]
+        if partes and partes[-1] not in variantes:
+            variantes.append(partes[-1])
+        if len(partes) >= 2:
+            cola = "_".join(partes[1:])
+            if cola not in variantes:
+                variantes.append(cola)
+    return variantes
 
 
 def _asegurar_columnas_diario(conn):
@@ -139,108 +165,140 @@ def _obtener_mapa_agentes(conn):
     return mapa
 
 
-def _obtener_mapa_precios_ofertas_diario(conn, fecha_str):
-    """
-    Lee los precios de oferta en US$/MWh para la fecha operativa si existe la tabla.
-    """
+def _indexar_ofertas(por_fh_raw, por_h_raw):
+    """Expande los diccionarios de ofertas con variantes normalizadas del nodo."""
     por_fh = {}
     por_h = {}
     agrup_n = {}
 
-    try:
-        df_of = ejecutar_consulta_df(
-            """
-            SELECT UPPER(TRIM(COALESCE(codigo_nodo, nodo, ''))) AS nodo,
-                   SUBSTR(TRIM(COALESCE(fecha_operacion, fecha, '')), 1, 10) AS fecha_op,
-                   TRIM(COALESCE(hora, '')) AS hora_raw,
-                   COALESCE(precio_usd_mwh, costo_vg, precio_exante, precio, 0.0) AS precio
-            FROM fact_ofertas_contratos
-            """,
-            conn,
-        )
-    except Exception:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-        df_of = pd.DataFrame()
-
-    if not df_of.empty:
-        for _, r in df_of.iterrows():
-            nodo = _limpiar_str(r.get("nodo")).upper()
-            f_op = _limpiar_str(r.get("fecha_op"))[:10]
-            h_raw = _limpiar_str(r.get("hora_raw")).replace(":00", "").strip()
-            h_str = f"{int(h_raw):02d}" if h_raw.isdigit() else ""
+    if isinstance(por_fh_raw, dict):
+        for (nodo, f_op, h_str), pr in por_fh_raw.items():
             try:
-                pr = float(r.get("precio") or 0.0)
+                val = float(pr or 0.0)
             except Exception:
-                pr = 0.0
-
-            if not nodo or pr <= 0.0:
                 continue
-            if f_op and f_op != fecha_str:
-                continue
+            f_clean = _limpiar_str(f_op)[:10]
+            h_clean = _limpiar_str(h_str)
+            if len(h_clean) == 2 and h_clean.isdigit():
+                h_clean = f"{h_clean}:00"
+            for var in _variantes_nodo(nodo):
+                if f_clean and h_clean:
+                    por_fh[(var, f_clean, h_clean)] = val
+                if h_clean:
+                    por_h[(var, h_clean)] = val
+                agrup_n.setdefault(var, []).append(val)
 
-            if f_op and h_str:
-                por_fh[(nodo, f_op, h_str)] = pr
-            if h_str:
-                por_h[(nodo, h_str)] = pr
-            agrup_n.setdefault(nodo, []).append(pr)
+    if isinstance(por_h_raw, dict):
+        for (nodo, h_str), pr in por_h_raw.items():
+            try:
+                val = float(pr or 0.0)
+            except Exception:
+                continue
+            h_clean = _limpiar_str(h_str)
+            if len(h_clean) == 2 and h_clean.isdigit():
+                h_clean = f"{h_clean}:00"
+            for var in _variantes_nodo(nodo):
+                if h_clean and (var, h_clean) not in por_h:
+                    por_h[(var, h_clean)] = val
+                agrup_n.setdefault(var, []).append(val)
 
     por_n = {n: (sum(vals) / len(vals)) for n, vals in agrup_n.items() if vals}
     return {"por_fh": por_fh, "por_h": por_h, "por_n": por_n}
 
 
+def _obtener_mapa_precios_ofertas_diario(conn, fecha_str):
+    """Consulta dim_precios_ofertas_horarios mediante obtener_mapa_precios_ofertas."""
+    try:
+        por_fh_raw, por_h_raw = obtener_mapa_precios_ofertas(
+            conn, fecha_inicio=fecha_str, fecha_fin=fecha_str
+        )
+        # Si no hay registros exactos para esa fecha, consultar sin filtro de fecha como respaldo
+        if not por_fh_raw and not por_h_raw:
+            por_fh_raw, por_h_raw = obtener_mapa_precios_ofertas(conn)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        por_fh_raw, por_h_raw = {}, {}
+
+    return _indexar_ofertas(por_fh_raw, por_h_raw)
+
+
 def _resolver_precio_item(item, hora_str, fecha_str, precios_contratos, mapa_ofertas_bd):
     """
-    Resuelve el precio en US$/MWh para un contrato en una hora dada (ej. '00'..'23').
+    Resuelve el precio en US$/MWh para un contrato en una hora dada (ej. '00:00'..'23:00').
     """
-    h_2d = str(hora_str or "00").replace(":00", "").strip().zfill(2)[:2]
+    h_raw = str(hora_str or "00").replace(":00", "").strip().zfill(2)[:2]
+    h_full = f"{h_raw}:00"
     tipo = _limpiar_str(item.get("tipo")).lower()
     cp = _limpiar_str(item.get("contraparte")).upper()
     pto = _limpiar_str(item.get("punto")).upper()
+    vars_pto = _variantes_nodo(pto) or ([pto] if pto else [])
 
+    # 1. Precio explícito por hora dentro del item si existe
     precios_hora_item = item.get("precios_hora")
     if isinstance(precios_hora_item, dict):
-        for k_h in (f"{h_2d}:00", h_2d):
+        for k_h in (h_full, h_raw):
             if k_h in precios_hora_item and precios_hora_item[k_h] is not None:
                 return float(precios_hora_item[k_h] or 0.0)
 
+    # 2. Mapa externo pasado a construir_datos_diarios_agente
     if isinstance(precios_contratos, dict):
         if "por_fh" in precios_contratos or "por_h" in precios_contratos or "por_n" in precios_contratos:
             p_fh = precios_contratos.get("por_fh") or {}
             p_h = precios_contratos.get("por_h") or {}
             p_n = precios_contratos.get("por_n") or {}
-            if pto and fecha_str and (pto, fecha_str, h_2d) in p_fh:
-                return float(p_fh[(pto, fecha_str, h_2d)] or 0.0)
-            if pto and (pto, h_2d) in p_h:
-                return float(p_h[(pto, h_2d)] or 0.0)
-            if pto and pto in p_n:
-                return float(p_n[pto] or 0.0)
+            for v in vars_pto:
+                if fecha_str and (v, fecha_str, h_full) in p_fh:
+                    return float(p_fh[(v, fecha_str, h_full)] or 0.0)
+                if fecha_str and (v, fecha_str, h_raw) in p_fh:
+                    return float(p_fh[(v, fecha_str, h_raw)] or 0.0)
+            for v in vars_pto:
+                if (v, h_full) in p_h:
+                    return float(p_h[(v, h_full)] or 0.0)
+                if (v, h_raw) in p_h:
+                    return float(p_h[(v, h_raw)] or 0.0)
+            for v in vars_pto:
+                if v in p_n:
+                    return float(p_n[v] or 0.0)
         else:
-            for clave in (
-                (tipo, cp, pto, h_2d),
-                (tipo, pto, h_2d),
-                (pto, h_2d),
-                (tipo, cp, pto),
-                (tipo, pto),
-                (cp, pto),
-                (pto,),
-            ):
-                if clave in precios_contratos and precios_contratos[clave] is not None:
-                    return float(precios_contratos[clave] or 0.0)
+            for v in vars_pto:
+                for clave in (
+                    (tipo, cp, v, h_raw),
+                    (tipo, v, h_raw),
+                    (v, h_raw),
+                    (tipo, cp, v, h_full),
+                    (tipo, v, h_full),
+                    (v, h_full),
+                    (tipo, cp, v),
+                    (tipo, v),
+                    (cp, v),
+                    (v,),
+                ):
+                    if clave in precios_contratos and precios_contratos[clave] is not None:
+                        return float(precios_contratos[clave] or 0.0)
 
-    if isinstance(mapa_ofertas_bd, dict) and pto:
+    # 3. Ofertas cargadas en BD (dim_precios_ofertas_horarios)
+    if isinstance(mapa_ofertas_bd, dict) and vars_pto:
         p_fh = mapa_ofertas_bd.get("por_fh") or {}
         p_h = mapa_ofertas_bd.get("por_h") or {}
         p_n = mapa_ofertas_bd.get("por_n") or {}
-        if fecha_str and (pto, fecha_str, h_2d) in p_fh:
-            return float(p_fh[(pto, fecha_str, h_2d)] or 0.0)
-        if (pto, h_2d) in p_h:
-            return float(p_h[(pto, h_2d)] or 0.0)
-        if pto in p_n:
-            return float(p_n[pto] or 0.0)
+        for v in vars_pto:
+            if fecha_str and (v, fecha_str, h_full) in p_fh:
+                return float(p_fh[(v, fecha_str, h_full)] or 0.0)
+            if fecha_str and (v, fecha_str, h_raw) in p_fh:
+                return float(p_fh[(v, fecha_str, h_raw)] or 0.0)
+        for v in vars_pto:
+            if (v, h_full) in p_h:
+                return float(p_h[(v, h_full)] or 0.0)
+            if (v, h_raw) in p_h:
+                return float(p_h[(v, h_raw)] or 0.0)
+        for v in vars_pto:
+            if v in p_n:
+                return float(p_n[v] or 0.0)
 
+    # 4. Precio base guardado en el propio item si existe
     if item.get("precio_usd_mwh") is not None:
         return float(item.get("precio_usd_mwh") or 0.0)
 
@@ -281,9 +339,9 @@ def _formatear_fecha_larga_es(fecha_iso):
 def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios_contratos=None):
     """
     Construye la estructura horaria (00:00 a 23:00) de un agente para una fecha operativa:
-- Contratos agrupados por (tipo_transaccion ['r'|'i'], agente_contraparte, punto_medida),
-        incluyendo MWh, precio (US$/MWh) y monto (Total US$) por hora
-- Compras y Ventas de Oportunidad (MWh, US$/MWh, Total US$), incluyendo flexibilidad de ENEE
+    - Contratos agrupados por (tipo_transaccion ['r'|'i'], agente_contraparte, punto_medida),
+      incluyendo MWh, precio (US$/MWh) y monto (Total US$) por hora
+    - Compras y Ventas de Oportunidad (MWh, US$/MWh, Total US$), incluyendo flexibilidad de ENEE
     """
     _asegurar_columnas_diario(conn)
 
