@@ -15,6 +15,7 @@ from reportlab.platypus import (
     Paragraph,
     Spacer,
     Image,
+    KeepTogether,
 )
 
 from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres, ESQUEMA_PG
@@ -336,7 +337,7 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente):
     }
 
 
-def _crear_logo_cnd_ajustado(ruta_logo, alto_objetivo=16 * mm, max_ancho=68 * mm):
+def _crear_logo_cnd_ajustado(ruta_logo, alto_objetivo=13 * mm, max_ancho=64 * mm):
     if not ruta_logo or not os.path.exists(ruta_logo):
         return ""
     try:
@@ -367,7 +368,8 @@ def generar_pdf_diario_agente_cnd(
     ruta_salida=None,
 ):
     """
-    Genera el PDF institucional 'INFORME DE TRANSACCIONES REGIONALES' diario por agente.
+    Genera el PDF institucional 'INFORME DE TRANSACCIONES REGIONALES' diario por agente
+    ajustado para encajar en una sola hoja.
     """
     datos = construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente)
     ag_clean = datos["codigo_agente"]
@@ -388,60 +390,60 @@ def generar_pdf_diario_agente_cnd(
     doc = SimpleDocTemplate(
         ruta_salida,
         pagesize=pagesize,
-        leftMargin=10 * mm,
-        rightMargin=10 * mm,
-        topMargin=10 * mm,
-        bottomMargin=10 * mm,
+        leftMargin=8 * mm,
+        rightMargin=8 * mm,
+        topMargin=7.5 * mm,
+        bottomMargin=7.5 * mm,
     )
     ancho_util = doc.width
 
     st_titulo = ParagraphStyle(
         "TituloCND",
         fontName="Helvetica-Bold",
-        fontSize=11,
-        leading=13,
+        fontSize=10.5,
+        leading=12.5,
         alignment=TA_CENTER,
     )
     st_subtitulo = ParagraphStyle(
         "SubtituloCND",
         fontName="Helvetica-Bold",
-        fontSize=9.5,
-        leading=12,
+        fontSize=9,
+        leading=11,
         alignment=TA_CENTER,
     )
     st_fecha = ParagraphStyle(
         "FechaCND",
         fontName="Helvetica-Bold",
-        fontSize=9,
-        leading=11,
+        fontSize=8.5,
+        leading=10.5,
         alignment=TA_CENTER,
     )
     st_hdr = ParagraphStyle(
         "HdrTabla",
         fontName="Helvetica-Bold",
-        fontSize=7.2,
-        leading=8.8,
+        fontSize=6.8,
+        leading=8.2,
         alignment=TA_CENTER,
     )
     st_hdr_small = ParagraphStyle(
         "HdrTablaSmall",
         fontName="Helvetica-Bold",
-        fontSize=6.8,
-        leading=8.2,
+        fontSize=6.4,
+        leading=7.6,
         alignment=TA_CENTER,
     )
     st_firma = ParagraphStyle(
         "FirmaCND",
         fontName="Helvetica",
-        fontSize=8.5,
-        leading=11,
+        fontSize=8,
+        leading=10,
         alignment=TA_CENTER,
     )
 
     elementos = []
 
-    logo_obj = _crear_logo_cnd_ajustado(ruta_logo, alto_objetivo=15 * mm, max_ancho=68 * mm)
-    col_logo_w = 72 * mm
+    logo_obj = _crear_logo_cnd_ajustado(ruta_logo, alto_objetivo=13 * mm, max_ancho=64 * mm)
+    col_logo_w = 68 * mm
     col_tit_w = ancho_util - col_logo_w
 
     bloque_titulos = [
@@ -461,11 +463,11 @@ def generar_pdf_diario_agente_cnd(
             ("LEFTPADDING", (0, 0), (-1, -1), 0),
             ("RIGHTPADDING", (0, 0), (-1, -1), 0),
             ("TOPPADDING", (0, 0), (-1, -1), 0),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
         ])
     )
     elementos.append(tbl_encabezado)
-    elementos.append(Spacer(1, 3 * mm))
+    elementos.append(Spacer(1, 2 * mm))
 
     mostrar_bloque_compra = n_comp > 0 or (n_comp == 0 and n_vent == 0)
     cols_bloque_venta = n_vent
@@ -632,7 +634,7 @@ def generar_pdf_diario_agente_cnd(
     data_tabla.append(fila_tot)
 
     num_columnas = len(fila0)
-    w_hora = 15 * mm
+    w_hora = 14 * mm
     w_resto = (ancho_util - w_hora) / max(num_columnas - 1, 1)
     col_widths = [w_hora] + [w_resto] * (num_columnas - 1)
 
@@ -645,25 +647,22 @@ def generar_pdf_diario_agente_cnd(
         ("FONTNAME", (0, 0), (-1, 5), "Helvetica-Bold"),
         ("FONTNAME", (0, 6), (-1, -2), "Helvetica"),
         ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
-        ("FONTSIZE", (0, 6), (-1, -1), 7.3),
+        ("FONTSIZE", (0, 6), (-1, -1), 6.8),
         ("ALIGN", (0, 0), (-1, 5), "CENTER"),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("ALIGN", (0, 6), (0, -1), "CENTER"),
         ("ALIGN", (1, 6), (-1, -1), "RIGHT"),
         ("BACKGROUND", (0, 0), (-1, 5), colors.HexColor("#F8FAFC")),
         ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#EEF2F6")),
-        ("TOPPADDING", (0, 0), (-1, 5), 2.2),
-        ("BOTTOMPADDING", (0, 0), (-1, 5), 2.2),
-        ("TOPPADDING", (0, 6), (-1, -1), 1.6),
-        ("BOTTOMPADDING", (0, 6), (-1, -1), 1.6),
-        ("LEFTPADDING", (0, 0), (-1, -1), 2.5),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 2.5),
+        ("TOPPADDING", (0, 0), (-1, 5), 1.5),
+        ("BOTTOMPADDING", (0, 0), (-1, 5), 1.5),
+        ("TOPPADDING", (0, 6), (-1, -1), 1.25),
+        ("BOTTOMPADDING", (0, 6), (-1, -1), 1.25),
+        ("LEFTPADDING", (0, 0), (-1, -1), 2.0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 2.0),
     ]
     estilo.extend(spans)
     tabla.setStyle(TableStyle(estilo))
-
-    elementos.append(tabla)
-    elementos.append(Spacer(1, 10 * mm))
 
     nombre_firma = _limpiar_str(elaborado_por) or "____________________________________"
     lineas_firma = [
@@ -676,11 +675,12 @@ def generar_pdf_diario_agente_cnd(
     tbl_firma.setStyle(
         TableStyle([
             ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-            ("TOPPADDING", (0, 0), (-1, -1), 1),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+            ("TOPPADDING", (0, 0), (-1, -1), 0.5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 0.5),
         ])
     )
-    elementos.append(tbl_firma)
+
+    elementos.append(KeepTogether([tabla, Spacer(1, 5 * mm), tbl_firma]))
 
     doc.build(elementos)
     return ruta_salida
