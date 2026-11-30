@@ -6,12 +6,34 @@ import pandas as pd
 
 from db_mer import ejecutar_sql, ejecutar_consulta_df, es_postgres
 
-# Mapeo por defecto entre punto de medida / contrato y el nodo guardado en las ofertas.
+# Mapeo por defecto entre punto de medida / contrato y el nodo canónico de oferta.
 MAPEO_NODO_OFERTA_DEFAULT = {
     "3_3183_012": "COPAN",
     "6GPANAM|3_3183_012": "COPAN",
     "3_3310_006": "PRADOS",
     "6GPANAM|3_3310_006": "PRADOS",
+}
+
+# Posibles nombres o variantes con las que puede aparecer cada nodo en BD
+# (por ejemplo según cómo se nombró el archivo o la unidad).
+ALIAS_NODOS_OFERTA = {
+    "COPAN": [
+        "COPAN",
+        "COPAN U1",
+        "COPAN_U1",
+        "COPAN 1",
+        "COPAN_1",
+    ],
+    "PRADOS": [
+        "PRADOS",
+        "PNM",
+        "PNM U1",
+        "PNM_U1",
+        "PNM PRADOS",
+        "PNM_PRADOS",
+        "PRADOS U1",
+        "PRADOS_U1",
+    ],
 }
 
 
@@ -223,6 +245,36 @@ def listar_nodos_ofertas_disponibles(conn):
         except Exception:
             pass
     return []
+
+
+def expandir_alias_nodo(nodo_objetivo, nodos_disponibles=None):
+    """
+    Expande un nodo objetivo (ej. 'COPAN' o 'PRADOS') a todos sus alias configurados
+    y, si hay nodos disponibles en BD, incluye cualquier nodo que contenga el nombre base.
+    """
+    base = _sin_tildes(_limpiar_texto(nodo_objetivo)).upper()
+    if not base:
+        return []
+
+    candidatos = []
+    for canon, aliases in ALIAS_NODOS_OFERTA.items():
+        c_norm = _sin_tildes(canon).upper()
+        a_norms = [_sin_tildes(a).upper() for a in aliases if _limpiar_texto(a)]
+        if base == c_norm or base in a_norms:
+            for item in [c_norm] + a_norms:
+                if item and item not in candidatos:
+                    candidatos.append(item)
+
+    if base not in candidatos:
+        candidatos.insert(0, base)
+
+    if nodos_disponibles:
+        for nd in nodos_disponibles:
+            nd_norm = _sin_tildes(_limpiar_texto(nd)).upper()
+            if nd_norm and base in nd_norm and nd_norm not in candidatos:
+                candidatos.append(nd_norm)
+
+    return candidatos
 
 
 def parsear_oferta_excel(archivo_o_bytes, nombre_archivo="", nodo_override=None):
