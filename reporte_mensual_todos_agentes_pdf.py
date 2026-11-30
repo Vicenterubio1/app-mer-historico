@@ -254,7 +254,7 @@ def generar_pdf_mensual_todos_agentes_cnd(
 ):
     """
     Genera el PDF institucional en UNA SOLA HOJA condensando por día las transacciones
-    de todos los agentes nacionales (ej. 3DENEE y 3GENEE).
+    de todos los agentes nacionales (ej. 3DENEE y 3GENEE), con 3 decimales en energía (MWh).
     """
     datos = construir_datos_mensuales_todos_agentes(
         conn, anio, mes, agentes=agentes, pais_prefijo=pais_prefijo
@@ -352,9 +352,6 @@ def generar_pdf_mensual_todos_agentes_cnd(
     elementos.append(tbl_encabezado)
     elementos.append(Spacer(1, 1.4 * mm))
 
-    # Cada agente ocupa 8 columnas:
-    # Compra Cont (MWh), Venta Cont (MWh),
-    # Compra Op (MWh, US$/MWh, Total US$), Venta Op (MWh, US$/MWh, Total US$)
     fila0 = [Paragraph("FECHA", st_hdr)]
     fila1 = [""]
     fila2 = [""]
@@ -396,7 +393,7 @@ def generar_pdf_mensual_todos_agentes_cnd(
         for k in range(8):
             spans.append(("SPAN", (col_idx + k, 2), (col_idx + k, 3)))
 
-        pesos.extend([0.92, 0.92, 0.82, 0.82, 0.95, 0.82, 0.82, 0.95])
+        pesos.extend([0.92, 0.92, 0.88, 0.80, 0.94, 0.88, 0.80, 0.94])
         col_idx += 8
 
     data_tabla = [fila0, fila1, fila2, fila3]
@@ -439,10 +436,10 @@ def generar_pdf_mensual_todos_agentes_cnd(
             fila_f.extend([
                 f"{tc:,.3f}",
                 f"{tv:,.3f}",
-                f"{oc_m:,.2f}",
+                f"{oc_m:,.3f}",
                 f"{oc_u:,.2f}",
                 f"{oc_tot:,.2f}",
-                f"{ov_m:,.2f}",
+                f"{ov_m:,.3f}",
                 f"{ov_u:,.2f}",
                 f"{ov_tot:,.2f}",
             ])
@@ -457,10 +454,10 @@ def generar_pdf_mensual_todos_agentes_cnd(
         fila_tot.extend([
             f"{t['tc']:,.3f}",
             f"{t['tv']:,.3f}",
-            f"{t['oc_m']:,.2f}",
+            f"{t['oc_m']:,.3f}",
             f"{prom_c:,.2f}",
             f"{t['oc_tot']:,.2f}",
-            f"{t['ov_m']:,.2f}",
+            f"{t['ov_m']:,.3f}",
             f"{prom_v:,.2f}",
             f"{t['ov_tot']:,.2f}",
         ])
@@ -478,7 +475,7 @@ def generar_pdf_mensual_todos_agentes_cnd(
         ("FONTNAME", (0, 0), (-1, 3), "Helvetica-Bold"),
         ("FONTNAME", (0, 4), (-1, -2), "Helvetica"),
         ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
-        ("FONTSIZE", (0, 4), (-1, -1), 5.3),
+        ("FONTSIZE", (0, 4), (-1, -1), 5.2),
         ("ALIGN", (0, 0), (-1, 3), "CENTER"),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("ALIGN", (0, 4), (0, -1), "CENTER"),
