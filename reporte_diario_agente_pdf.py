@@ -1,5 +1,6 @@
 import os
 import re
+import unicodedata
 from datetime import datetime
 import pandas as pd
 
@@ -56,6 +57,13 @@ MESES_LARGO_ES = {
 }
 
 
+def _sin_tildes(texto):
+    if not texto:
+        return ""
+    norm = unicodedata.normalize("NFKD", str(texto))
+    return "".join(ch for ch in norm if not unicodedata.combining(ch))
+
+
 def _limpiar_str(val):
     if val is None or pd.isna(val):
         return ""
@@ -68,8 +76,8 @@ def _limpiar_str(val):
 
 
 def _variantes_nodo_estricto(codigo):
-    """Variantes normalizadas de un nodo/punto sin promediar distintos nodos."""
-    c = _limpiar_str(codigo).upper()
+    """Variantes normalizadas (sin tildes) de un nodo/punto sin promediar distintos nodos."""
+    c = _sin_tildes(_limpiar_str(codigo)).upper()
     if not c:
         return []
     variantes = [c]
@@ -84,9 +92,9 @@ def _variantes_nodo_estricto(codigo):
 
 def _resolver_nodo_objetivo(item, mapa_asociaciones):
     """Resuelve el nodo de oferta asociado a un contrato."""
-    tipo = _limpiar_str(item.get("tipo")).lower()
-    cp = _limpiar_str(item.get("contraparte")).upper()
-    pto = _limpiar_str(item.get("punto")).upper()
+    tipo = _sin_tildes(_limpiar_str(item.get("tipo"))).lower()
+    cp = _sin_tildes(_limpiar_str(item.get("contraparte"))).upper()
+    pto = _sin_tildes(_limpiar_str(item.get("punto"))).upper()
 
     candidatos = [
         f"{tipo}|{cp}|{pto}".upper(),
@@ -97,7 +105,7 @@ def _resolver_nodo_objetivo(item, mapa_asociaciones):
     if isinstance(mapa_asociaciones, dict):
         for k in candidatos:
             if k and k in mapa_asociaciones and mapa_asociaciones[k]:
-                return _limpiar_str(mapa_asociaciones[k]).upper()
+                return _sin_tildes(_limpiar_str(mapa_asociaciones[k])).upper()
     return pto
 
 
@@ -190,7 +198,7 @@ def _indexar_ofertas_por_nodo(por_fh_raw, por_h_raw):
                 val = float(pr or 0.0)
             except Exception:
                 continue
-            nodo_u = _limpiar_str(nodo).upper()
+            nodo_u = _sin_tildes(_limpiar_str(nodo)).upper()
             if nodo_u:
                 nodos_detectados.add(nodo_u)
             f_clean = _limpiar_str(f_op)[:10]
@@ -209,7 +217,7 @@ def _indexar_ofertas_por_nodo(por_fh_raw, por_h_raw):
                 val = float(pr or 0.0)
             except Exception:
                 continue
-            nodo_u = _limpiar_str(nodo).upper()
+            nodo_u = _sin_tildes(_limpiar_str(nodo)).upper()
             if nodo_u:
                 nodos_detectados.add(nodo_u)
             h_clean = _limpiar_str(h_str)
@@ -246,20 +254,18 @@ def _resolver_precio_item(item, hora_str, fecha_str, precios_contratos, mapa_ofe
     """
     h_raw = str(hora_str or "00").replace(":00", "").strip().zfill(2)[:2]
     h_full = f"{h_raw}:00"
-    tipo = _limpiar_str(item.get("tipo")).lower()
-    cp = _limpiar_str(item.get("contraparte")).upper()
-    pto = _limpiar_str(item.get("punto")).upper()
+    tipo = _sin_tildes(_limpiar_str(item.get("tipo"))).lower()
+    cp = _sin_tildes(_limpiar_str(item.get("contraparte"))).upper()
+    pto = _sin_tildes(_limpiar_str(item.get("punto"))).upper()
     nodo_obj = _resolver_nodo_objetivo(item, mapa_asociaciones)
     vars_nodo = _variantes_nodo_estricto(nodo_obj)
 
-    # 1. Precio explícito por hora dentro del item si existe
     precios_hora_item = item.get("precios_hora")
     if isinstance(precios_hora_item, dict):
         for k_h in (h_full, h_raw):
             if k_h in precios_hora_item and precios_hora_item[k_h] is not None:
                 return float(precios_hora_item[k_h] or 0.0)
 
-    # 2. Mapa externo pasado a construir_datos_diarios_agente
     if isinstance(precios_contratos, dict):
         if "por_fh" in precios_contratos or "por_h" in precios_contratos:
             p_fh = precios_contratos.get("por_fh") or {}
@@ -291,7 +297,6 @@ def _resolver_precio_item(item, hora_str, fecha_str, precios_contratos, mapa_ofe
                     if clave in precios_contratos and precios_contratos[clave] is not None:
                         return float(precios_contratos[clave] or 0.0)
 
-    # 3. Ofertas cargadas en BD (dim_precios_ofertas_horarios) por nodo asociado
     if isinstance(mapa_ofertas_bd, dict) and vars_nodo:
         p_fh = mapa_ofertas_bd.get("por_fh") or {}
         p_h = mapa_ofertas_bd.get("por_h") or {}
