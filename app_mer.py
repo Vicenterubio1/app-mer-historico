@@ -45,8 +45,6 @@ MESES_LARGO_ES = {
     12: "diciembre",
 }
 
-_COLUMNAS_VERIFICADAS = False
-
 
 def _limpiar_str(val):
     if val is None or pd.isna(val):
@@ -68,11 +66,7 @@ def formatear_fecha_larga_es(fecha_str):
 
 
 def _asegurar_columnas_diario(conn):
-    """Garantiza que existan las columnas de puntos de medida en TCP y TOP (una vez por proceso)."""
-    global _COLUMNAS_VERIFICADAS
-    if _COLUMNAS_VERIFICADAS:
-        return
-
+    """Garantiza que existan las columnas de puntos de medida en TCP y TOP."""
     cur = conn.cursor()
     try:
         if es_postgres(conn):
@@ -93,7 +87,6 @@ def _asegurar_columnas_diario(conn):
             if "punto_medida" not in cols_top:
                 ejecutar_sql(cur, "ALTER TABLE fact_oportunidad_top ADD COLUMN punto_medida TEXT DEFAULT '';")
         conn.commit()
-        _COLUMNAS_VERIFICADAS = True
     except Exception:
         try:
             conn.rollback()
@@ -297,7 +290,7 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente):
         fila = {"Hora": f"{h}:00"}
         tot_comp = 0.0
         for idx, c_info in enumerate(compras_cols, 1):
-            val = c_info["valores"][h]
+            val = float(c_info["valores"][h] or 0.0)
             tot_comp += val
             etiq = f"{c_info['cp']} ({c_info['pm_nac']})"
             if etiq in fila:
@@ -308,7 +301,7 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente):
 
         tot_vent = 0.0
         for idx, v_info in enumerate(ventas_cols, 1):
-            val = v_info["valores"][h]
+            val = float(v_info["valores"][h] or 0.0)
             tot_vent += val
             etiq = f"Venta {v_info['cp']} ({v_info['pm_nac']})"
             if etiq in fila:
@@ -317,10 +310,10 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente):
         if ventas_cols:
             fila["Total Venta (MWh)"] = tot_vent
 
-        oc_m = op_compra_mwh[h]
-        oc_u = op_compra_usd[h]
-        ov_m = op_venta_mwh[h]
-        ov_u = op_venta_usd[h]
+        oc_m = float(op_compra_mwh[h] or 0.0)
+        oc_u = float(op_compra_usd[h] or 0.0)
+        ov_m = float(op_venta_mwh[h] or 0.0)
+        ov_u = float(op_venta_usd[h] or 0.0)
 
         fila["Compras Op. (MWh)"] = oc_m
         fila["Compras Op. (US$/MWh)"] = oc_u
@@ -409,14 +402,6 @@ def generar_pdf_diario_agente_cnd(
     )
     ancho_util = doc.width
 
-    # Ajustar tipografía dinámicamente si hay muchas columnas
-    es_densa = total_cols >= 12
-    fs_hdr = 5.6 if es_densa else 6.6
-    ld_hdr = 6.8 if es_densa else 8.0
-    fs_celda = 5.8 if es_densa else 6.6
-    pad_v_hdr = 0.9 if es_densa else 1.4
-    pad_v_row = 0.85 if es_densa else 1.2
-
     st_titulo = ParagraphStyle(
         "TituloCND",
         fontName="Helvetica-Bold",
@@ -441,18 +426,16 @@ def generar_pdf_diario_agente_cnd(
     st_hdr = ParagraphStyle(
         "HdrTabla",
         fontName="Helvetica-Bold",
-        fontSize=fs_hdr,
-        leading=ld_hdr,
+        fontSize=6.2,
+        leading=7.5,
         alignment=TA_CENTER,
-        wordWrap="CJK",
     )
     st_hdr_small = ParagraphStyle(
         "HdrTablaSmall",
         fontName="Helvetica-Bold",
-        fontSize=max(5.2, fs_hdr - 0.3),
-        leading=max(6.4, ld_hdr - 0.4),
+        fontSize=5.8,
+        leading=7.0,
         alignment=TA_CENTER,
-        wordWrap="CJK",
     )
     st_firma = ParagraphStyle(
         "FirmaCND",
@@ -526,11 +509,11 @@ def generar_pdf_diario_agente_cnd(
             col_idx += 1
 
         fila0.append(Paragraph("Total Compra (MWh)", st_hdr))
-        fila1.extend(["", "", "", "", ""])
-        fila2.pop()
-        fila3.pop()
-        fila4.pop()
-        fila5.pop()
+        fila1.append("")
+        fila2.append("")
+        fila3.append("")
+        fila4.append("")
+        fila5.append("")
         spans.append(("SPAN", (col_idx, 0), (col_idx, 5)))
         col_idx += 1
 
@@ -546,11 +529,11 @@ def generar_pdf_diario_agente_cnd(
             col_idx += 1
 
         fila0.append(Paragraph("Total Venta (MWh)", st_hdr))
-        fila1.extend(["", "", "", "", ""])
-        fila2.pop()
-        fila3.pop()
-        fila4.pop()
-        fila5.pop()
+        fila1.append("")
+        fila2.append("")
+        fila3.append("")
+        fila4.append("")
+        fila5.append("")
         spans.append(("SPAN", (col_idx, 0), (col_idx, 5)))
         col_idx += 1
 
@@ -601,7 +584,7 @@ def generar_pdf_diario_agente_cnd(
             if n_comp > 0:
                 suma_h_comp = 0.0
                 for idx, c_info in enumerate(compras_cols):
-                    v = c_info["valores"][h]
+                    v = float(c_info["valores"][h] or 0.0)
                     totales_comp_cols[idx] += v
                     suma_h_comp += v
                     fila_h.append(f"{v:,.3f}")
@@ -612,18 +595,18 @@ def generar_pdf_diario_agente_cnd(
         if cols_bloque_venta > 0:
             suma_h_vent = 0.0
             for idx, v_info in enumerate(ventas_cols):
-                v = v_info["valores"][h]
+                v = float(v_info["valores"][h] or 0.0)
                 totales_vent_cols[idx] += v
                 suma_h_vent += v
                 fila_h.append(f"{v:,.3f}")
             fila_h.append(f"{suma_h_vent:,.3f}")
 
-        oc_m = datos["op_compra_mwh"][h]
-        oc_u = datos["op_compra_usd"][h]
+        oc_m = float(datos["op_compra_mwh"][h] or 0.0)
+        oc_u = float(datos["op_compra_usd"][h] or 0.0)
         oc_tot = oc_m * oc_u
 
-        ov_m = datos["op_venta_mwh"][h]
-        ov_u = datos["op_venta_usd"][h]
+        ov_m = float(datos["op_venta_mwh"][h] or 0.0)
+        ov_u = float(datos["op_venta_usd"][h] or 0.0)
         ov_tot = ov_m * ov_u
 
         tot_op_comp_mwh += oc_m
@@ -681,17 +664,17 @@ def generar_pdf_diario_agente_cnd(
         ("FONTNAME", (0, 0), (-1, 5), "Helvetica-Bold"),
         ("FONTNAME", (0, 6), (-1, -2), "Helvetica"),
         ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
-        ("FONTSIZE", (0, 6), (-1, -1), fs_celda),
+        ("FONTSIZE", (0, 6), (-1, -1), 6.2),
         ("ALIGN", (0, 0), (-1, 5), "CENTER"),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("ALIGN", (0, 6), (0, -1), "CENTER"),
         ("ALIGN", (1, 6), (-1, -1), "RIGHT"),
         ("BACKGROUND", (0, 0), (-1, 5), colors.HexColor("#F8FAFC")),
         ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#EEF2F6")),
-        ("TOPPADDING", (0, 0), (-1, 5), pad_v_hdr),
-        ("BOTTOMPADDING", (0, 0), (-1, 5), pad_v_hdr),
-        ("TOPPADDING", (0, 6), (-1, -1), pad_v_row),
-        ("BOTTOMPADDING", (0, 6), (-1, -1), pad_v_row),
+        ("TOPPADDING", (0, 0), (-1, 5), 1.2),
+        ("BOTTOMPADDING", (0, 0), (-1, 5), 1.2),
+        ("TOPPADDING", (0, 6), (-1, -1), 1.0),
+        ("BOTTOMPADDING", (0, 6), (-1, -1), 1.0),
         ("LEFTPADDING", (0, 0), (-1, -1), 1.5),
         ("RIGHTPADDING", (0, 0), (-1, -1), 1.5),
     ]
