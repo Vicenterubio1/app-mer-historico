@@ -1,5 +1,6 @@
 import os
 import re
+import unicodedata
 from datetime import datetime, time
 import pandas as pd
 
@@ -12,6 +13,13 @@ MAPEO_NODO_OFERTA_DEFAULT = {
     "3_3310_006": "PRADOS",
     "6GPANAM|3_3310_006": "PRADOS",
 }
+
+
+def _sin_tildes(texto):
+    if not texto:
+        return ""
+    norm = unicodedata.normalize("NFKD", str(texto))
+    return "".join(ch for ch in norm if not unicodedata.combining(ch))
 
 
 def _limpiar_texto(val):
@@ -33,7 +41,7 @@ def _normalizar_fecha(val):
     s = _limpiar_texto(val)
     if not s:
         return ""
-    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%Y-%m-%d %H:%M:%S"):
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m/%Y", "%Y/%m/%d", "%Y-%m-%d %H:%M:%S"):
         try:
             return datetime.strptime(s[:19], fmt).strftime("%Y-%m-%d")
         except ValueError:
@@ -65,12 +73,12 @@ def _normalizar_hora(val):
 
 def _detectar_nodo(nombre_archivo, nodo_override=None):
     if nodo_override and _limpiar_texto(nodo_override):
-        return _limpiar_texto(nodo_override).upper()
+        return _sin_tildes(_limpiar_texto(nodo_override)).upper()
     base = os.path.splitext(os.path.basename(nombre_archivo or ""))[0]
     partes = base.split("_")
     if len(partes) >= 2 and partes[-1].strip():
-        return partes[-1].strip().upper()
-    return base.strip().upper() or "SIN_NODO"
+        return _sin_tildes(partes[-1].strip()).upper()
+    return _sin_tildes(base.strip()).upper() or "SIN_NODO"
 
 
 def asegurar_tabla_ofertas(conn):
@@ -138,8 +146,8 @@ def asegurar_tabla_mapeo_ofertas(conn):
 def guardar_mapeo_contrato_oferta(conn, clave_contrato, nodo_oferta):
     """Guarda o actualiza la asociación entre un contrato/punto/contraparte y un nodo de oferta."""
     asegurar_tabla_mapeo_ofertas(conn)
-    clave_clean = _limpiar_texto(clave_contrato).upper()
-    nodo_clean = _limpiar_texto(nodo_oferta).upper()
+    clave_clean = _sin_tildes(_limpiar_texto(clave_contrato)).upper()
+    nodo_clean = _sin_tildes(_limpiar_texto(nodo_oferta)).upper()
     if not clave_clean or not nodo_clean:
         return False
 
@@ -175,7 +183,7 @@ def guardar_mapeo_contrato_oferta(conn, clave_contrato, nodo_oferta):
 def obtener_mapa_asociaciones_ofertas(conn):
     """Devuelve dict {clave_contrato_upper: nodo_oferta_upper} combinando default y BD."""
     mapa = {
-        _limpiar_texto(k).upper(): _limpiar_texto(v).upper()
+        _sin_tildes(_limpiar_texto(k)).upper(): _sin_tildes(_limpiar_texto(v)).upper()
         for k, v in (MAPEO_NODO_OFERTA_DEFAULT or {}).items()
         if _limpiar_texto(k) and _limpiar_texto(v)
     }
@@ -187,8 +195,8 @@ def obtener_mapa_asociaciones_ofertas(conn):
         )
         if not df.empty:
             for _, r in df.iterrows():
-                k = _limpiar_texto(r.get("clave_contrato")).upper()
-                v = _limpiar_texto(r.get("nodo_oferta")).upper()
+                k = _sin_tildes(_limpiar_texto(r.get("clave_contrato"))).upper()
+                v = _sin_tildes(_limpiar_texto(r.get("nodo_oferta"))).upper()
                 if k and v:
                     mapa[k] = v
     except Exception:
@@ -208,7 +216,7 @@ def listar_nodos_ofertas_disponibles(conn):
             conn,
         )
         if not df.empty:
-            return [_limpiar_texto(x).upper() for x in df["nodo"].tolist() if _limpiar_texto(x)]
+            return [_sin_tildes(_limpiar_texto(x)).upper() for x in df["nodo"].tolist() if _limpiar_texto(x)]
     except Exception:
         try:
             conn.rollback()
@@ -380,7 +388,7 @@ def obtener_mapa_precios_ofertas(conn, fecha_inicio=None, fecha_fin=None):
     por_hora = {}
     if not df.empty:
         for _, r in df.iterrows():
-            nodo = _limpiar_texto(r.get("nodo")).upper()
+            nodo = _sin_tildes(_limpiar_texto(r.get("nodo"))).upper()
             f_iso = _limpiar_texto(r.get("fecha_operacion"))[:10]
             h_str = _normalizar_hora(r.get("hora"))
             pr = float(r.get("precio_usd_mwh") or 0.0)
