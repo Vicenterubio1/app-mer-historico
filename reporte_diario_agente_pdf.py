@@ -15,7 +15,6 @@ from reportlab.platypus import (
     Paragraph,
     Spacer,
     Image,
-    KeepTogether,
 )
 
 from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres, ESQUEMA_PG
@@ -311,10 +310,17 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente):
         if ventas_cols:
             fila["Total Venta (MWh)"] = tot_vent
 
-        fila["Compras Op. (MWh)"] = op_compra_mwh[h]
-        fila["Compras Op. (US$/MWh)"] = op_compra_usd[h]
-        fila["Ventas Op. (MWh)"] = op_venta_mwh[h]
-        fila["Ventas Op. (US$/MWh)"] = op_venta_usd[h]
+        oc_m = op_compra_mwh[h]
+        oc_u = op_compra_usd[h]
+        ov_m = op_venta_mwh[h]
+        ov_u = op_venta_usd[h]
+
+        fila["Compras Op. (MWh)"] = oc_m
+        fila["Compras Op. (US$/MWh)"] = oc_u
+        fila["Compras Op. (Total US$)"] = oc_m * oc_u
+        fila["Ventas Op. (MWh)"] = ov_m
+        fila["Ventas Op. (US$/MWh)"] = ov_u
+        fila["Ventas Op. (Total US$)"] = ov_m * ov_u
         filas_df.append(fila)
 
     df_resumen = pd.DataFrame(filas_df)
@@ -383,7 +389,7 @@ def generar_pdf_diario_agente_cnd(
     n_comp = len(compras_cols)
     n_vent = len(ventas_cols)
 
-    total_cols = 1 + (n_comp + 1 if n_comp > 0 else 0) + (n_vent + 1 if n_vent > 0 else 0) + 4
+    total_cols = 1 + (n_comp + 1 if n_comp > 0 else 0) + (n_vent + 1 if n_vent > 0 else 0) + 6
     usar_landscape = total_cols > 7
     pagesize = landscape(letter) if usar_landscape else letter
 
@@ -421,15 +427,15 @@ def generar_pdf_diario_agente_cnd(
     st_hdr = ParagraphStyle(
         "HdrTabla",
         fontName="Helvetica-Bold",
-        fontSize=6.8,
-        leading=8.2,
+        fontSize=6.6,
+        leading=8.0,
         alignment=TA_CENTER,
     )
     st_hdr_small = ParagraphStyle(
         "HdrTablaSmall",
         fontName="Helvetica-Bold",
-        fontSize=6.4,
-        leading=7.6,
+        fontSize=6.2,
+        leading=7.4,
         alignment=TA_CENTER,
     )
     st_firma = ParagraphStyle(
@@ -479,10 +485,7 @@ def generar_pdf_diario_agente_cnd(
     fila4 = [""]
     fila5 = [""]
 
-    spans = [
-        ("SPAN", (0, 0), (0, 5)),
-    ]
-
+    spans = [("SPAN", (0, 0), (0, 5))]
     col_idx = 1
 
     if mostrar_bloque_compra:
@@ -536,28 +539,36 @@ def generar_pdf_diario_agente_cnd(
         col_idx += 1
 
     c_op_comp_ini = col_idx
-    fila0.extend([Paragraph("COMPRAS OPORTUNIDAD", st_hdr), ""])
-    fila1.extend(["", ""])
-    fila2.extend(["", ""])
-    fila3.extend([Paragraph("Punto de Medida", st_hdr_small), ""])
-    fila4.extend([Paragraph(datos["op_compra_pm"] or "-", st_hdr_small), ""])
-    fila5.extend([Paragraph("MWh", st_hdr_small), Paragraph("US$/MWh", st_hdr_small)])
-    spans.append(("SPAN", (c_op_comp_ini, 0), (c_op_comp_ini + 1, 2)))
-    spans.append(("SPAN", (c_op_comp_ini, 3), (c_op_comp_ini + 1, 3)))
-    spans.append(("SPAN", (c_op_comp_ini, 4), (c_op_comp_ini + 1, 4)))
-    col_idx += 2
+    fila0.extend([Paragraph("COMPRAS OPORTUNIDAD", st_hdr), "", ""])
+    fila1.extend(["", "", ""])
+    fila2.extend(["", "", ""])
+    fila3.extend([Paragraph("Punto de Medida", st_hdr_small), "", ""])
+    fila4.extend([Paragraph(datos["op_compra_pm"] or "-", st_hdr_small), "", ""])
+    fila5.extend([
+        Paragraph("MWh", st_hdr_small),
+        Paragraph("US$/MWh", st_hdr_small),
+        Paragraph("Total US$", st_hdr_small),
+    ])
+    spans.append(("SPAN", (c_op_comp_ini, 0), (c_op_comp_ini + 2, 2)))
+    spans.append(("SPAN", (c_op_comp_ini, 3), (c_op_comp_ini + 2, 3)))
+    spans.append(("SPAN", (c_op_comp_ini, 4), (c_op_comp_ini + 2, 4)))
+    col_idx += 3
 
     c_op_vent_ini = col_idx
-    fila0.extend([Paragraph("VENTAS OPORTUNIDAD", st_hdr), ""])
-    fila1.extend(["", ""])
-    fila2.extend(["", ""])
-    fila3.extend([Paragraph("Punto de Medida", st_hdr_small), ""])
-    fila4.extend([Paragraph(datos["op_venta_pm"] or "-", st_hdr_small), ""])
-    fila5.extend([Paragraph("MWh", st_hdr_small), Paragraph("US$/MWh", st_hdr_small)])
-    spans.append(("SPAN", (c_op_vent_ini, 0), (c_op_vent_ini + 1, 2)))
-    spans.append(("SPAN", (c_op_vent_ini, 3), (c_op_vent_ini + 1, 3)))
-    spans.append(("SPAN", (c_op_vent_ini, 4), (c_op_vent_ini + 1, 4)))
-    col_idx += 2
+    fila0.extend([Paragraph("VENTAS OPORTUNIDAD", st_hdr), "", ""])
+    fila1.extend(["", "", ""])
+    fila2.extend(["", "", ""])
+    fila3.extend([Paragraph("Punto de Medida", st_hdr_small), "", ""])
+    fila4.extend([Paragraph(datos["op_venta_pm"] or "-", st_hdr_small), "", ""])
+    fila5.extend([
+        Paragraph("MWh", st_hdr_small),
+        Paragraph("US$/MWh", st_hdr_small),
+        Paragraph("Total US$", st_hdr_small),
+    ])
+    spans.append(("SPAN", (c_op_vent_ini, 0), (c_op_vent_ini + 2, 2)))
+    spans.append(("SPAN", (c_op_vent_ini, 3), (c_op_vent_ini + 2, 3)))
+    spans.append(("SPAN", (c_op_vent_ini, 4), (c_op_vent_ini + 2, 4)))
+    col_idx += 3
 
     data_tabla = [fila0, fila1, fila2, fila3, fila4, fila5]
 
@@ -593,19 +604,24 @@ def generar_pdf_diario_agente_cnd(
 
         oc_m = datos["op_compra_mwh"][h]
         oc_u = datos["op_compra_usd"][h]
+        oc_tot = oc_m * oc_u
+
         ov_m = datos["op_venta_mwh"][h]
         ov_u = datos["op_venta_usd"][h]
+        ov_tot = ov_m * ov_u
 
         tot_op_comp_mwh += oc_m
-        tot_op_comp_monto += oc_m * oc_u
+        tot_op_comp_monto += oc_tot
         tot_op_vent_mwh += ov_m
-        tot_op_vent_monto += ov_m * ov_u
+        tot_op_vent_monto += ov_tot
 
         fila_h.extend([
             f"{oc_m:,.2f}",
             f"{oc_u:,.2f}",
+            f"{oc_tot:,.2f}",
             f"{ov_m:,.2f}",
             f"{ov_u:,.2f}",
+            f"{ov_tot:,.2f}",
         ])
         data_tabla.append(fila_h)
 
@@ -628,8 +644,10 @@ def generar_pdf_diario_agente_cnd(
     fila_tot.extend([
         f"{tot_op_comp_mwh:,.2f}",
         f"{prom_pond_comp:,.2f}",
+        f"{tot_op_comp_monto:,.2f}",
         f"{tot_op_vent_mwh:,.2f}",
         f"{prom_pond_vent:,.2f}",
+        f"{tot_op_vent_monto:,.2f}",
     ])
     data_tabla.append(fila_tot)
 
@@ -647,22 +665,25 @@ def generar_pdf_diario_agente_cnd(
         ("FONTNAME", (0, 0), (-1, 5), "Helvetica-Bold"),
         ("FONTNAME", (0, 6), (-1, -2), "Helvetica"),
         ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
-        ("FONTSIZE", (0, 6), (-1, -1), 6.8),
+        ("FONTSIZE", (0, 6), (-1, -1), 6.6),
         ("ALIGN", (0, 0), (-1, 5), "CENTER"),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("ALIGN", (0, 6), (0, -1), "CENTER"),
         ("ALIGN", (1, 6), (-1, -1), "RIGHT"),
         ("BACKGROUND", (0, 0), (-1, 5), colors.HexColor("#F8FAFC")),
         ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#EEF2F6")),
-        ("TOPPADDING", (0, 0), (-1, 5), 1.5),
-        ("BOTTOMPADDING", (0, 0), (-1, 5), 1.5),
-        ("TOPPADDING", (0, 6), (-1, -1), 1.25),
-        ("BOTTOMPADDING", (0, 6), (-1, -1), 1.25),
-        ("LEFTPADDING", (0, 0), (-1, -1), 2.0),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 2.0),
+        ("TOPPADDING", (0, 0), (-1, 5), 1.4),
+        ("BOTTOMPADDING", (0, 0), (-1, 5), 1.4),
+        ("TOPPADDING", (0, 6), (-1, -1), 1.2),
+        ("BOTTOMPADDING", (0, 6), (-1, -1), 1.2),
+        ("LEFTPADDING", (0, 0), (-1, -1), 1.8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 1.8),
     ]
     estilo.extend(spans)
     tabla.setStyle(TableStyle(estilo))
+
+    elementos.append(tabla)
+    elementos.append(Spacer(1, 4 * mm))
 
     nombre_firma = _limpiar_str(elaborado_por) or "____________________________________"
     lineas_firma = [
@@ -679,8 +700,7 @@ def generar_pdf_diario_agente_cnd(
             ("BOTTOMPADDING", (0, 0), (-1, -1), 0.5),
         ])
     )
-
-    elementos.append(KeepTogether([tabla, Spacer(1, 5 * mm), tbl_firma]))
+    elementos.append(tbl_firma)
 
     doc.build(elementos)
     return ruta_salida
