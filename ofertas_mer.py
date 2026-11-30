@@ -5,6 +5,15 @@ import pandas as pd
 
 from db_mer import ejecutar_sql, ejecutar_consulta_df, es_postgres
 
+# Mapeo opcional por defecto: la clave puede ser "PUNTO" (ej. "3_3183_012"),
+# "CONTRAPARTE|PUNTO" (ej. "6GPANAM|3_3183_012"), "TIPO|CONTRAPARTE|PUNTO"
+# o "CONTRAPARTE" (ej. "6GPANAM").
+MAPEO_NODO_OFERTA_DEFAULT = {
+    # Ejemplo:
+    # "3_3183_012": "PNM",
+    # "3_3310_006": "PNM",
+}
+
 
 def _limpiar_texto(val):
     if val is None or pd.isna(val):
@@ -99,6 +108,116 @@ def asegurar_tabla_ofertas(conn):
     cur.close()
 
 
+def asegurar_tabla_mapeo_ofertas(conn):
+    cur = conn.cursor()
+    if es_postgres(conn):
+        ejecutar_sql(
+            cur,
+            """
+            CREATE TABLE IF NOT EXISTS dim_mapeo_contratos_ofertas (
+                clave_contrato TEXT PRIMARY KEY,
+                nodo_oferta TEXT NOT NULL,
+                actualizado_en TEXT DEFAULT ''
+            )
+            """,
+        )
+    else:
+        ejecutar_sql(
+            cur,
+            """
+            CREATE TABLE IF NOT EXISTS dim_mapeo_contratos_ofertas (
+                clave_contrato TEXT PRIMARY KEY,
+                nodo_oferta TEXT NOT NULL,
+                actualizado_en TEXT DEFAULT ''
+            )
+            """,
+        )
+    conn.commit()
+    cur.close()
+
+
+def guardar_mapeo_contrato_oferta(conn, clave_contrato, nodo_oferta):
+    """Guarda o actualiza la asociación entre un contrato/punto/contraparte y un nodo de oferta."""
+    asegurar_tabla_mapeo_ofertas(conn)
+    clave_clean = _limpiar_texto(clave_contrato).upper()
+    nodo_clean = _limpiar_texto(nodo_oferta).upper()
+    if not clave_clean or not nodo_clean:
+        return False
+
+    ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cur = conn.cursor()
+    if es_postgres(conn):
+        ejecutar_sql(
+            cur,
+            """
+            INSERT INTO dim_mapeo_contratos_ofertas (clave_contrato, nodo_oferta, actualizado_en)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (clave_contrato)
+            DO UPDATE SET
+                nodo_oferta = EXCLUDED.nodo_oferta,
+                actualizado_en = EXCLUDED.actualizado_en
+            """,
+            (clave_clean, nodo_clean, ahora),
+        )
+    else:
+        ejecutar_sql(
+            cur,
+            """
+            INSERT OR REPLACE INTO dim_mapeo_contratos_ofertas (clave_contrato, nodo_oferta, actualizado_en)
+            VALUES (?, ?, ?)
+            """,
+            (clave_clean, nodo_clean, ahora),
+        )
+    conn.commit()
+    cur.close()
+    return True
+
+
+def obtener_mapa_asociaciones_ofertas(conn):
+    """Devuelve dict {clave_contrato_upper: nodo_oferta_upper} combinando default y BD."""
+    mapa = {
+        _limpiar_texto(k).upper(): _limpiar_texto(v).upper()
+        for k, v in (MAPEO_NODO_OFERTA_DEFAULT or {}).items()
+        if _limpiar_texto(k) and _limpiar_texto(v)
+    }
+    try:
+        asegurar_tabla_mapeo_ofertas(conn)
+        df = ejecutar_consulta_df(
+            "SELECT clave_contrato, nodo_oferta FROM dim_mapeo_contratos_ofertas",
+            conn,
+        )
+        if not df.empty:
+            for _, r in df.iterrows():
+                k = _limpiar_texto(r.get("clave_contrato")).upper()
+                v = _limpiar_texto(r.get("nodo_oferta")).upper()
+                if k and v:
+                    mapa[k] = v
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    return mapa
+
+
+def listar_nodos_ofertas_disponibles(conn):
+    """Lista los nodos distintos cargados en dim_precios_ofertas_horarios."""
+    try:
+        asegurar_tabla_ofertas(conn)
+        df = ejecutar_consulta_df(
+            "SELECT DISTINCT UPPER(TRIM(nodo)) AS nodo FROM dim_precios_ofertas_horarios ORDER BY 1",
+            conn,
+        )
+        if not df.empty:
+            return [_limpiar_texto(x).upper() for x in df["nodo"].tolist() if _limpiar_texto(x)]
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    return []
+
+
 def parsear_oferta_excel(archivo_o_bytes, nombre_archivo="", nodo_override=None):
     """
     Lee el archivo de oferta (ej. PNM02112026S_Prados.xlsx) y devuelve un DataFrame
@@ -113,7 +232,6 @@ def parsear_oferta_excel(archivo_o_bytes, nombre_archivo="", nodo_override=None)
     hoja = "FORMATO SEMANAL" if "FORMATO SEMANAL" in xls.sheet_names else xls.sheet_names[0]
     df_raw = pd.read_excel(xls, sheet_name=hoja, header=None)
 
-    # Localizar fila de encabezados (FECHA / HORA / COSTO VG)
     fila_hdr = None
     col_fecha = col_hora = col_precio = None
     for idx, row in df_raw.iterrows():
@@ -129,7 +247,6 @@ def parsear_oferta_excel(archivo_o_bytes, nombre_archivo="", nodo_override=None)
             break
 
     if fila_hdr is None or col_fecha is None or col_hora is None or col_precio is None:
-        # Estructura estándar de FORMATO SEMANAL (encabezado en fila 12, datos desde fila 13)
         col_fecha, col_hora, col_precio = 1, 2, 4
         datos = df_raw.iloc[13:]
     else:
