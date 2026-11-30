@@ -124,6 +124,122 @@ def _obtener_mapa_agentes(conn):
     return mapa
 
 
+def _obtener_mapa_precios_ofertas_diario(conn, fecha_str):
+    """
+    Lee los precios de oferta en US$/MWh para la fecha operativa.
+    Soporta tablas de ofertas si existen y devuelve:
+    - por_fh: {(nodo_upper, fecha_iso, hora_2dig): precio_float}
+    - por_h:  {(nodo_upper, hora_2dig): precio_float}
+    - por_n:  {nodo_upper: precio_promedio_float}
+    """
+    por_fh = {}
+    por_h = {}
+    agrup_n = {}
+
+    try:
+        df_of = ejecutar_consulta_df(
+            """
+            SELECT UPPER(TRIM(COALESCE(codigo_nodo, nodo, ''))) AS nodo,
+                   SUBSTR(TRIM(COALESCE(fecha_operacion, fecha, '')), 1, 10) AS fecha_op,
+                   TRIM(COALESCE(hora, '')) AS hora_raw,
+                   COALESCE(precio_usd_mwh, costo_vg, precio_exante, precio, 0.0) AS precio
+            FROM fact_ofertas_contratos
+            """,
+            conn,
+        )
+    except Exception:
+        df_of = pd.DataFrame()
+
+    if not df_of.empty:
+        for _, r in df_of.iterrows():
+            nodo = _limpiar_str(r.get("nodo")).upper()
+            f_op = _limpiar_str(r.get("fecha_op"))[:10]
+            h_raw = _limpiar_str(r.get("hora_raw")).replace(":00", "").strip()
+            if h_raw.isdigit():
+                h_str = f"{int(h_raw):02d}"
+            else:
+                h_str = ""
+            try:
+                pr = float(r.get("precio") or 0.0)
+            except Exception:
+                pr = 0.0
+
+            if not nodo or pr <= 0.0:
+                continue
+            if f_op and f_op != fecha_str:
+                continue
+
+            if f_op and h_str:
+                por_fh[(nodo, f_op, h_str)] = pr
+            if h_str:
+                por_h[(nodo, h_str)] = pr
+            agrup_n.setdefault(nodo, []).append(pr)
+
+    por_n = {n: (sum(vals) / len(vals)) for n, vals in agrup_n.items() if vals}
+    return {"por_fh": por_fh, "por_h": por_h, "por_n": por_n}
+
+
+def _resolver_precio_item(item, hora_str, fecha_str, precios_contratos, mapa_ofertas_bd):
+    """
+    Resuelve el precio en US$/MWh para un contrato en una hora dada (ej. '00'..'23').
+    Prioriza precios pasados externamente (`precios_contratos`) y luego ofertas en BD.
+    """
+    h_2d = str(hora_str or "00").replace(":00", "").strip().zfill(2)[:2]
+    tipo = _limpiar_str(item.get("tipo")).lower()
+    cp = _limpiar_str(item.get("contraparte")).upper()
+    pto = _limpiar_str(item.get("punto")).upper()
+
+    # 1. Precio explícito por hora dentro del item si existe
+    precios_hora_item = item.get("precios_hora")
+    if isinstance(precios_hora_item, dict):
+        for k_h in (f"{h_2d}:00", h_2d):
+            if k_h in precios_hora_item and precios_hora_item[k_h] is not None:
+                return float(precios_hora_item[k_h] or 0.0)
+
+    # 2. Mapa externo pasado a construir_datos_diarios_agente
+    if isinstance(precios_contratos, dict):
+        if "por_fh" in precios_contratos or "por_h" in precios_contratos or "por_n" in precios_contratos:
+            p_fh = precios_contratos.get("por_fh") or {}
+            p_h = precios_contratos.get("por_h") or {}
+            p_n = precios_contratos.get("por_n") or {}
+            if pto and fecha_str and (pto, fecha_str, h_2d) in p_fh:
+                return float(p_fh[(pto, fecha_str, h_2d)] or 0.0)
+            if pto and (pto, h_2d) in p_h:
+                return float(p_h[(pto, h_2d)] or 0.0)
+            if pto and pto in p_n:
+                return float(p_n[pto] or 0.0)
+        else:
+            for clave in (
+                (tipo, cp, pto, h_2d),
+                (tipo, pto, h_2d),
+                (pto, h_2d),
+                (tipo, cp, pto),
+                (tipo, pto),
+                (cp, pto),
+                (pto,),
+            ):
+                if clave in precios_contratos and precios_contratos[clave] is not None:
+                    return float(precios_contratos[clave] or 0.0)
+
+    # 3. Ofertas cargadas en BD para esa fecha / hora / nodo
+    if isinstance(mapa_ofertas_bd, dict) and pto:
+        p_fh = mapa_ofertas_bd.get("por_fh") or {}
+        p_h = mapa_ofertas_bd.get("por_h") or {}
+        p_n = mapa_ofertas_bd.get("por_n") or {}
+        if fecha_str and (pto, fecha_str, h_2d) in p_fh:
+            return float(p_fh[(pto, fecha_str, h_2d)] or 0.0)
+        if (pto, h_2d) in p_h:
+            return float(p_h[(pto, h_2d)] or 0.0)
+        if pto in p_n:
+            return float(p_n[pto] or 0.0)
+
+    # 4. Precio base guardado en el propio item si existe
+    if item.get("precio_usd_mwh") is not None:
+        return float(item.get("precio_usd_mwh") or 0.0)
+
+    return 0.0
+
+
 def _crear_logo_cnd_ajustado(ruta_logo, alto_objetivo=11.5 * mm, max_ancho=56 * mm):
     if not ruta_logo or not os.path.exists(ruta_logo):
         return ""
@@ -155,17 +271,19 @@ def _formatear_fecha_larga_es(fecha_iso):
     return f"{dt.day:02d} de {MESES_LARGO_ES[dt.month]} de {dt.year}"
 
 
-def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente):
+def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios_contratos=None):
     """
     Construye la estructura horaria (00:00 a 23:00) de un agente para una fecha operativa:
-    - Contratos agrupados por (tipo_transaccion ['r'|'i'], agente_contraparte, punto_medida)
-    - Compras y Ventas de Oportunidad (MWh, US$/MWh, Total US$), incluyendo flexibilidad de ENEE
+- Contratos agrupados por (tipo_transaccion ['r'|'i'], agente_contraparte, punto_medida),
+        incluyendo MWh, precio (US$/MWh) y monto (Total US$) por hora
+- Compras y Ventas de Oportunidad (MWh, US$/MWh, Total US$), incluyendo flexibilidad de ENEE
     """
     _asegurar_columnas_diario(conn)
 
     fecha_str = str(fecha_operacion)[:10]
     ag_cod = _limpiar_str(codigo_agente).upper()
     mapa_ag = _obtener_mapa_agentes(conn)
+    mapa_ofertas_bd = _obtener_mapa_precios_ofertas_diario(conn, fecha_str)
     nombre_agente = mapa_ag.get(ag_cod) or ag_cod
     es_enee = "ENEE" in ag_cod
 
@@ -227,7 +345,7 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente):
 
             tipo = _limpiar_str(r.get("tipo")).lower()
             cp = _limpiar_str(r.get("contraparte")).upper() or "SIN_CP"
-            punto = _limpiar_str(r.get("punto"))
+            punto = _limpiar_str(r.get("punto")).upper()
             t_cont = _limpiar_str(r.get("tipo_contrato")).upper()
             t_of = _limpiar_str(r.get("tipo_oferta")).lower()
             mwh = float(r.get("mwh") or 0.0)
@@ -248,6 +366,8 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente):
                     "nombre_contraparte": mapa_ag.get(cp) or cp,
                     "punto": punto,
                     "valores": {hh: 0.0 for hh in horas},
+                    "precios": {hh: 0.0 for hh in horas},
+                    "montos": {hh: 0.0 for hh in horas},
                 }
             contratos_map[clave]["valores"][hora] += mwh
 
@@ -270,6 +390,24 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente):
                 op_venta_mwh[hora] += mwh
                 op_venta_monto[hora] += monto
 
+    # Calcular precio y monto horario por contrato
+    for item in contratos_map.values():
+        for h in horas:
+            mwh_h = float(item["valores"].get(h, 0.0) or 0.0)
+            pr_h = _resolver_precio_item(
+                item=item,
+                hora_str=h,
+                fecha_str=fecha_str,
+                precios_contratos=precios_contratos,
+                mapa_ofertas_bd=mapa_ofertas_bd,
+            )
+            item["precios"][h] = pr_h
+            item["montos"][h] = mwh_h * pr_h
+
+        tot_m = sum(float(v or 0.0) for v in item["valores"].values())
+        tot_u = sum(float(v or 0.0) for v in item["montos"].values())
+        item["precio_usd_mwh"] = (tot_u / tot_m) if abs(tot_m) > 1e-9 else 0.0
+
     compras_cont = sorted(
         [v for k, v in contratos_map.items() if k[0] == "r"],
         key=lambda x: (x["contraparte"], x["punto"]),
@@ -283,16 +421,26 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente):
     for h in horas:
         fila = {"Hora": h}
         for idx, c_item in enumerate(compras_cont, start=1):
-            etq = f"Comp. Cont. {idx} ({c_item['contraparte']}" + (
+            base = f"Comp. Cont. {idx} ({c_item['contraparte']}" + (
                 f"/{c_item['punto']}" if c_item["punto"] else ""
-            ) + ") [MWh]"
-            fila[etq] = c_item["valores"][h]
+            ) + ")"
+            mwh_h = float(c_item["valores"].get(h, 0.0) or 0.0)
+            pr_h = float(c_item["precios"].get(h, 0.0) or 0.0)
+            usd_h = float(c_item["montos"].get(h, mwh_h * pr_h) or 0.0)
+            fila[f"{base} (MWh)"] = mwh_h
+            fila[f"{base} (US$/MWh)"] = pr_h
+            fila[f"{base} (Total US$)"] = usd_h
 
         for idx, v_item in enumerate(ventas_cont, start=1):
-            etq = f"Vent. Cont. {idx} ({v_item['contraparte']}" + (
+            base = f"Vent. Cont. {idx} ({v_item['contraparte']}" + (
                 f"/{v_item['punto']}" if v_item["punto"] else ""
-            ) + ") [MWh]"
-            fila[etq] = v_item["valores"][h]
+            ) + ")"
+            mwh_h = float(v_item["valores"].get(h, 0.0) or 0.0)
+            pr_h = float(v_item["precios"].get(h, 0.0) or 0.0)
+            usd_h = float(v_item["montos"].get(h, mwh_h * pr_h) or 0.0)
+            fila[f"{base} (MWh)"] = mwh_h
+            fila[f"{base} (US$/MWh)"] = pr_h
+            fila[f"{base} (Total US$)"] = usd_h
 
         oc_m = op_compra_mwh[h]
         oc_tot = op_compra_monto[h]
@@ -336,12 +484,15 @@ def generar_pdf_diario_agente_cnd(
     ruta_logo="logo_cnd.png",
     elaborado_por="",
     ruta_salida=None,
+    precios_contratos=None,
 ):
     """
     Genera el PDF institucional diario por agente (00:00 a 23:00),
-    estandarizando todas las cantidades de energía (MWh) a 3 cifras decimales.
+    mostrando MWh, US$/MWh y Total US$ tanto en contratos como en oportunidad.
     """
-    datos = construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente)
+    datos = construir_datos_diarios_agente(
+        conn, fecha_operacion, codigo_agente, precios_contratos=precios_contratos
+    )
     fecha_str = datos["fecha_iso"]
     ag_cod = datos["codigo_agente"]
     nombre_ag = datos["nombre_agente"]
@@ -354,10 +505,10 @@ def generar_pdf_diario_agente_cnd(
     doc = SimpleDocTemplate(
         ruta_salida,
         pagesize=pagesize,
-        leftMargin=6 * mm,
-        rightMargin=6 * mm,
-        topMargin=6 * mm,
-        bottomMargin=6 * mm,
+        leftMargin=5 * mm,
+        rightMargin=5 * mm,
+        topMargin=5 * mm,
+        bottomMargin=5 * mm,
     )
     ancho_util = doc.width
 
@@ -385,15 +536,15 @@ def generar_pdf_diario_agente_cnd(
     st_hdr = ParagraphStyle(
         "HdrDiarioCND",
         fontName="Helvetica-Bold",
-        fontSize=5.8,
-        leading=6.8,
+        fontSize=5.5,
+        leading=6.5,
         alignment=TA_CENTER,
     )
     st_hdr_small = ParagraphStyle(
         "HdrDiarioSmallCND",
         fontName="Helvetica-Bold",
-        fontSize=5.2,
-        leading=6.2,
+        fontSize=4.9,
+        leading=5.8,
         alignment=TA_CENTER,
     )
     st_firma = ParagraphStyle(
@@ -443,34 +594,44 @@ def generar_pdf_diario_agente_cnd(
     fila2 = [""]
     fila3 = [""]
     spans = [("SPAN", (0, 0), (0, 3))]
-    pesos = [0.95]
+    pesos = [0.85]
     col_idx = 1
 
     if n_comp > 0:
-        fila0.extend([Paragraph("COMPRAS CONTRATOS (MWh)", st_hdr)] + [""] * (n_comp - 1))
-        fila1.extend([""] * n_comp)
-        spans.append(("SPAN", (col_idx, 0), (col_idx + n_comp - 1, 0)))
-        spans.append(("SPAN", (col_idx, 1), (col_idx + n_comp - 1, 1)))
+        w_comp = n_comp * 3
+        fila0.extend([Paragraph("COMPRAS CONTRATOS", st_hdr)] + [""] * (w_comp - 1))
+        fila1.extend([""] * w_comp)
+        spans.append(("SPAN", (col_idx, 0), (col_idx + w_comp - 1, 0)))
+        spans.append(("SPAN", (col_idx, 1), (col_idx + w_comp - 1, 1)))
         for c_item in compras_cont:
             etq_c = c_item["contraparte"] + (f"\n{c_item['punto']}" if c_item["punto"] else "")
-            fila2.append(Paragraph(etq_c, st_hdr_small))
-            fila3.append("")
-            spans.append(("SPAN", (col_idx, 2), (col_idx, 3)))
-            pesos.append(1.15)
-            col_idx += 1
+            fila2.extend([Paragraph(etq_c, st_hdr_small), "", ""])
+            fila3.extend([
+                Paragraph("MWh", st_hdr_small),
+                Paragraph("US$/MWh", st_hdr_small),
+                Paragraph("Total US$", st_hdr_small),
+            ])
+            spans.append(("SPAN", (col_idx, 2), (col_idx + 2, 2)))
+            pesos.extend([0.95, 0.85, 1.00])
+            col_idx += 3
 
     if n_vent > 0:
-        fila0.extend([Paragraph("VENTAS CONTRATOS (MWh)", st_hdr)] + [""] * (n_vent - 1))
-        fila1.extend([""] * n_vent)
-        spans.append(("SPAN", (col_idx, 0), (col_idx + n_vent - 1, 0)))
-        spans.append(("SPAN", (col_idx, 1), (col_idx + n_vent - 1, 1)))
+        w_vent = n_vent * 3
+        fila0.extend([Paragraph("VENTAS CONTRATOS", st_hdr)] + [""] * (w_vent - 1))
+        fila1.extend([""] * w_vent)
+        spans.append(("SPAN", (col_idx, 0), (col_idx + w_vent - 1, 0)))
+        spans.append(("SPAN", (col_idx, 1), (col_idx + w_vent - 1, 1)))
         for v_item in ventas_cont:
             etq_v = v_item["contraparte"] + (f"\n{v_item['punto']}" if v_item["punto"] else "")
-            fila2.append(Paragraph(etq_v, st_hdr_small))
-            fila3.append("")
-            spans.append(("SPAN", (col_idx, 2), (col_idx, 3)))
-            pesos.append(1.15)
-            col_idx += 1
+            fila2.extend([Paragraph(etq_v, st_hdr_small), "", ""])
+            fila3.extend([
+                Paragraph("MWh", st_hdr_small),
+                Paragraph("US$/MWh", st_hdr_small),
+                Paragraph("Total US$", st_hdr_small),
+            ])
+            spans.append(("SPAN", (col_idx, 2), (col_idx + 2, 2)))
+            pesos.extend([0.95, 0.85, 1.00])
+            col_idx += 3
 
     fila0.extend([Paragraph("TRANSACCIONES DE OPORTUNIDAD", st_hdr)] + [""] * 5)
     fila1.extend([
@@ -497,12 +658,14 @@ def generar_pdf_diario_agente_cnd(
     for k in range(6):
         spans.append(("SPAN", (col_idx + k, 2), (col_idx + k, 3)))
 
-    pesos.extend([1.05, 0.95, 1.15, 1.05, 0.95, 1.15])
+    pesos.extend([0.95, 0.85, 1.05, 0.95, 0.85, 1.05])
 
     data_tabla = [fila0, fila1, fila2, fila3]
 
-    tot_comp_vals = [0.0] * n_comp
-    tot_vent_vals = [0.0] * n_vent
+    tot_comp_mwh = [0.0] * n_comp
+    tot_comp_usd = [0.0] * n_comp
+    tot_vent_mwh = [0.0] * n_vent
+    tot_vent_usd = [0.0] * n_vent
     tot_oc_mwh = 0.0
     tot_oc_monto = 0.0
     tot_ov_mwh = 0.0
@@ -512,14 +675,20 @@ def generar_pdf_diario_agente_cnd(
         fila_h = [h]
 
         for idx_c, c_item in enumerate(compras_cont):
-            val_c = float(c_item["valores"][h] or 0.0)
-            tot_comp_vals[idx_c] += val_c
-            fila_h.append(f"{val_c:,.3f}")
+            mwh_c = float(c_item["valores"].get(h, 0.0) or 0.0)
+            pr_c = float(c_item.get("precios", {}).get(h, 0.0) or 0.0)
+            usd_c = float(c_item.get("montos", {}).get(h, mwh_c * pr_c) or 0.0)
+            tot_comp_mwh[idx_c] += mwh_c
+            tot_comp_usd[idx_c] += usd_c
+            fila_h.extend([f"{mwh_c:,.3f}", f"{pr_c:,.2f}", f"{usd_c:,.2f}"])
 
         for idx_v, v_item in enumerate(ventas_cont):
-            val_v = float(v_item["valores"][h] or 0.0)
-            tot_vent_vals[idx_v] += val_v
-            fila_h.append(f"{val_v:,.3f}")
+            mwh_v = float(v_item["valores"].get(h, 0.0) or 0.0)
+            pr_v = float(v_item.get("precios", {}).get(h, 0.0) or 0.0)
+            usd_v = float(v_item.get("montos", {}).get(h, mwh_v * pr_v) or 0.0)
+            tot_vent_mwh[idx_v] += mwh_v
+            tot_vent_usd[idx_v] += usd_v
+            fila_h.extend([f"{mwh_v:,.3f}", f"{pr_v:,.2f}", f"{usd_v:,.2f}"])
 
         oc_m = float(datos["op_compra_mwh"][h] or 0.0)
         oc_tot = float(datos["op_compra_monto"][h] or 0.0)
@@ -548,10 +717,18 @@ def generar_pdf_diario_agente_cnd(
     prom_ov = (tot_ov_monto / tot_ov_mwh) if tot_ov_mwh > 1e-9 else 0.0
 
     fila_tot = ["TOTAL"]
-    for vc in tot_comp_vals:
-        fila_tot.append(f"{vc:,.3f}")
-    for vv in tot_vent_vals:
-        fila_tot.append(f"{vv:,.3f}")
+    for idx_c in range(n_comp):
+        mc = tot_comp_mwh[idx_c]
+        uc = tot_comp_usd[idx_c]
+        pc = (uc / mc) if abs(mc) > 1e-9 else 0.0
+        fila_tot.extend([f"{mc:,.3f}", f"{pc:,.2f}", f"{uc:,.2f}"])
+
+    for idx_v in range(n_vent):
+        mv = tot_vent_mwh[idx_v]
+        uv = tot_vent_usd[idx_v]
+        pv = (uv / mv) if abs(mv) > 1e-9 else 0.0
+        fila_tot.extend([f"{mv:,.3f}", f"{pv:,.2f}", f"{uv:,.2f}"])
+
     fila_tot.extend([
         f"{tot_oc_mwh:,.3f}",
         f"{prom_oc:,.2f}",
@@ -564,6 +741,7 @@ def generar_pdf_diario_agente_cnd(
 
     suma_pesos = sum(pesos) or 1.0
     col_widths = [ancho_util * (p / suma_pesos) for p in pesos]
+    font_cuerpo = 5.4 if (n_comp + n_vent) <= 4 else 4.6
 
     tabla = Table(data_tabla, colWidths=col_widths, repeatRows=4)
 
@@ -574,7 +752,7 @@ def generar_pdf_diario_agente_cnd(
         ("FONTNAME", (0, 0), (-1, 3), "Helvetica-Bold"),
         ("FONTNAME", (0, 4), (-1, -2), "Helvetica"),
         ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
-        ("FONTSIZE", (0, 4), (-1, -1), 5.6),
+        ("FONTSIZE", (0, 4), (-1, -1), font_cuerpo),
         ("ALIGN", (0, 0), (-1, 3), "CENTER"),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("ALIGN", (0, 4), (0, -1), "CENTER"),
@@ -585,8 +763,8 @@ def generar_pdf_diario_agente_cnd(
         ("BOTTOMPADDING", (0, 0), (-1, 3), 1.0),
         ("TOPPADDING", (0, 4), (-1, -1), 0.8),
         ("BOTTOMPADDING", (0, 4), (-1, -1), 0.8),
-        ("LEFTPADDING", (0, 0), (-1, -1), 1.2),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 1.2),
+        ("LEFTPADDING", (0, 0), (-1, -1), 1.0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 1.0),
     ]
     estilo.extend(spans)
     tabla.setStyle(TableStyle(estilo))
