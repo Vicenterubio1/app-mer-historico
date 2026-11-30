@@ -6,7 +6,6 @@ import pandas as pd
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter, landscape
 from reportlab.lib.units import mm
-from reportlab.lib.utils import ImageReader
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.enums import TA_CENTER
 from reportlab.platypus import (
@@ -15,11 +14,9 @@ from reportlab.platypus import (
     TableStyle,
     Paragraph,
     Spacer,
-    Image,
 )
 
-from db_mer import ejecutar_consulta_df, es_postgres, ESQUEMA_PG
-from catalogo_oficial_mer import DIRECTORIO_AGENTES_MER
+from db_mer import ejecutar_consulta_df
 from reporte_diario_agente_pdf import (
     _limpiar_str,
     _asegurar_columnas_diario,
@@ -27,6 +24,39 @@ from reporte_diario_agente_pdf import (
     _crear_logo_cnd_ajustado,
     MESES_LARGO_ES,
 )
+
+
+def _completar_pm_cp_por_relacion(df_tcp):
+    """
+    Si para una misma contraparte y punto de medida nacional existen filas con
+    punto_medida_contraparte poblado y otras vacías (por ejemplo en fechas anteriores),
+    completa las vacías con el punto de medida de contraparte conocido más frecuente.
+    """
+    if df_tcp.empty:
+        return df_tcp
+
+    df_out = df_tcp.copy()
+    df_out["contraparte"] = df_out["contraparte"].apply(_limpiar_str)
+    df_out["pm_cp"] = df_out["pm_cp"].apply(_limpiar_str)
+    df_out["pm_nac"] = df_out["pm_nac"].apply(_limpiar_str)
+
+    validas = df_out[df_out["pm_cp"] != ""]
+    if validas.empty:
+        return df_out
+
+    mapa_pm_cp = {}
+    for (cp, pm_nac), grp in validas.groupby(["contraparte", "pm_nac"]):
+        moda = grp["pm_cp"].mode()
+        if not moda.empty:
+            mapa_pm_cp[(cp, pm_nac)] = _limpiar_str(moda.iloc[0])
+
+    def _resolver_pm_cp(row):
+        if row["pm_cp"]:
+            return row["pm_cp"]
+        return mapa_pm_cp.get((row["contraparte"], row["pm_nac"]), "")
+
+    df_out["pm_cp"] = df_out.apply(_resolver_pm_cp, axis=1)
+    return df_out
 
 
 def construir_datos_mensuales_agente(conn, anio, mes, codigo_agente):
@@ -139,9 +169,7 @@ def construir_datos_mensuales_agente(conn, anio, mes, codigo_agente):
 
     if not df_tcp.empty:
         df_tcp["fecha"] = df_tcp["fecha"].astype(str).str[:10]
-        df_tcp["contraparte"] = df_tcp["contraparte"].apply(_limpiar_str)
-        df_tcp["pm_cp"] = df_tcp["pm_cp"].apply(_limpiar_str)
-        df_tcp["pm_nac"] = df_tcp["pm_nac"].apply(_limpiar_str)
+        df_tcp = _completar_pm_cp_por_relacion(df_tcp)
 
         for tipo_tr, destino in [("r", compras_cols), ("i", ventas_cols)]:
             sub = df_tcp[df_tcp["tipo"] == tipo_tr]
