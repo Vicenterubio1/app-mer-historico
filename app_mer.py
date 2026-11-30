@@ -134,7 +134,17 @@ def _formato_preview_3dec_mwh(df_prev, col_etiqueta):
 
 def _obtener_precios_contratos_desde_ofertas(conn, fecha_inicio=None, fecha_fin=None):
     """Construye el diccionario de precios {(tipo, contraparte, nodo): precio} desde las ofertas cargadas."""
-    por_fh, por_h = obtener_mapa_precios_ofertas(conn, fecha_inicio=fecha_inicio, fecha_fin=fecha_fin)
+    try:
+        asegurar_esquema(conn)
+        por_fh, por_h = obtener_mapa_precios_ofertas(conn, fecha_inicio=fecha_inicio, fecha_fin=fecha_fin)
+    except Exception:
+        try:
+            conn.rollback()
+            asegurar_esquema(conn)
+        except Exception:
+            pass
+        return {}
+
     agrup = {}
     if por_fh:
         for (nodo, _f, _h), pr in por_fh.items():
@@ -684,10 +694,20 @@ def cargar_agentes_nacionales_activos():
 def cargar_datos_diarios_agente_cache(fecha_op, ag_cod):
     c = obtener_conexion()
     try:
+        try:
+            c.rollback()
+        except Exception:
+            pass
         asegurar_esquema(c)
-        datos = construir_datos_diarios_agente(c, fecha_op, ag_cod)
         precios_of = _obtener_precios_contratos_desde_ofertas(c, fecha_inicio=fecha_op, fecha_fin=fecha_op)
+        datos = construir_datos_diarios_agente(c, fecha_op, ag_cod, precios_contratos=precios_of)
         return _cruzar_precios_en_datos(datos, precios_of)
+    except Exception:
+        try:
+            c.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         c.close()
 
@@ -695,10 +715,20 @@ def cargar_datos_diarios_agente_cache(fecha_op, ag_cod):
 def cargar_datos_mensuales_agente_cache(anio_op, mes_op, ag_cod):
     c = obtener_conexion()
     try:
+        try:
+            c.rollback()
+        except Exception:
+            pass
         asegurar_esquema(c)
         datos = construir_datos_mensuales_agente(c, anio_op, mes_op, ag_cod)
         precios_of = _obtener_precios_contratos_desde_ofertas(c)
         return _cruzar_precios_en_datos(datos, precios_of)
+    except Exception:
+        try:
+            c.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         c.close()
 
@@ -706,10 +736,20 @@ def cargar_datos_mensuales_agente_cache(anio_op, mes_op, ag_cod):
 def cargar_datos_mensuales_todos_agentes_cache(anio_op, mes_op, agentes_lista, pais_pref):
     c = obtener_conexion()
     try:
+        try:
+            c.rollback()
+        except Exception:
+            pass
         asegurar_esquema(c)
         return construir_datos_mensuales_todos_agentes(
             c, anio_op, mes_op, agentes=list(agentes_lista) if agentes_lista else None, pais_prefijo=pais_pref
         )
+    except Exception:
+        try:
+            c.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         c.close()
 
@@ -1327,13 +1367,21 @@ with tab_reportes:
                 ):
                     c_d_pdf = obtener_conexion()
                     try:
+                        try:
+                            c_d_pdf.rollback()
+                        except Exception:
+                            pass
                         asegurar_esquema(c_d_pdf)
+                        precios_d_pdf = _obtener_precios_contratos_desde_ofertas(
+                            c_d_pdf, fecha_inicio=fecha_diario_sel, fecha_fin=fecha_diario_sel
+                        )
                         ruta_pdf_d = generar_pdf_diario_agente_cnd(
                             conn=c_d_pdf,
                             fecha_operacion=fecha_diario_sel,
                             codigo_agente=ag_diario_sel,
                             ruta_logo="logo_cnd.png",
                             elaborado_por=usuario_actual.get("nombre", ""),
+                            precios_contratos=precios_d_pdf,
                         )
                     finally:
                         c_d_pdf.close()
@@ -1480,6 +1528,10 @@ with tab_reportes:
                 ):
                     c_m_pdf = obtener_conexion()
                     try:
+                        try:
+                            c_m_pdf.rollback()
+                        except Exception:
+                            pass
                         asegurar_esquema(c_m_pdf)
                         ruta_pdf_m = generar_pdf_mensual_agente_cnd(
                             conn=c_m_pdf,
@@ -1597,6 +1649,10 @@ with tab_reportes:
                     ags_a_generar = st.session_state.get("todos_ag_lista", default_ags_cons)
                     c_ta_pdf = obtener_conexion()
                     try:
+                        try:
+                            c_ta_pdf.rollback()
+                        except Exception:
+                            pass
                         asegurar_esquema(c_ta_pdf)
                         ruta_pdf_ta = generar_pdf_mensual_todos_agentes_cnd(
                             conn=c_ta_pdf,
@@ -2718,6 +2774,10 @@ if es_admin and tab_ingesta is not None:
             if st.button("🏷️ Procesar y Guardar Ofertas", type="primary", key="btn_procesar_ofertas_mer"):
                 c_of = obtener_conexion()
                 try:
+                    try:
+                        c_of.rollback()
+                    except Exception:
+                        pass
                     asegurar_esquema(c_of)
                     res_of = cargar_ofertas_excel(c_of, archivos_ofertas)
                 finally:
