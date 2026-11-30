@@ -36,6 +36,10 @@ from reporte_diario_agente_pdf import (
     construir_datos_diarios_agente,
     generar_pdf_diario_agente_cnd,
 )
+from reporte_mensual_agente_pdf import (
+    construir_datos_mensuales_agente,
+    generar_pdf_mensual_agente_cnd,
+)
 from declaraciones_contratos import (
     evaluar_semaforo_declaracion,
     parsear_archivo_declaracion,
@@ -57,6 +61,8 @@ MAX_BYTES_ZIP = 25 * 1024 * 1024   # 25 MB por archivo ZIP en ingesta
 CLAVES_SESION_LIMPIABLES = [
     "pdf_diario_ag_bytes",
     "pdf_diario_ag_nombre",
+    "pdf_mensual_ag_bytes",
+    "pdf_mensual_ag_nombre",
     "pdf_cnd_bytes",
     "pdf_cnd_nombre",
     "pdf_anual_bytes",
@@ -620,6 +626,16 @@ def cargar_datos_diarios_agente_cache(fecha_op, ag_cod):
     try:
         asegurar_esquema(c)
         return construir_datos_diarios_agente(c, fecha_op, ag_cod)
+    finally:
+        c.close()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def cargar_datos_mensuales_agente_cache(anio_op, mes_op, ag_cod):
+    c = obtener_conexion()
+    try:
+        asegurar_esquema(c)
+        return construir_datos_mensuales_agente(c, anio_op, mes_op, ag_cod)
     finally:
         c.close()
 
@@ -1294,6 +1310,169 @@ with tab_reportes:
 
                     st.dataframe(
                         df_d_prev.style.format(fmt_d_cols),
+                        use_container_width=True,
+                        hide_index=True,
+                        height=310,
+                    )
+            else:
+                st.info("No hay agentes con registros para el país seleccionado.")
+
+        st.divider()
+
+        # ==========================================
+        # SECCIÓN: INFORME MENSUAL CONDENSADO POR DÍA POR AGENTE (PDF CND)
+        # ==========================================
+        st.subheader("🗓️ Informe Mensual de Transacciones Regionales por Agente (Condensado por Día)")
+        st.caption(
+            "Condensa por día (01 al cierre del mes) las transacciones del agente seleccionado: contratos por contraparte y punto de medida, más compras y ventas de oportunidad (MWh, US$/MWh y Total US$)."
+        )
+
+        if not agentes_activos_diario:
+            st.info("Aún no hay agentes registrados para generar el informe mensual por agente.")
+        else:
+            meses_disp_ag = sorted(list({str(f)[:7] for f in fechas_disp}), reverse=True)
+            opciones_pais_mensual = [
+                "TODOS (Regional)",
+                "HN - Honduras",
+                "GT - Guatemala",
+                "SV - El Salvador",
+                "NI - Nicaragua",
+                "CR - Costa Rica",
+                "PA - Panamá",
+            ]
+            col_m1, col_mpais, col_m2, col_m3, col_m4 = st.columns([0.9, 1.0, 1.6, 1.1, 1.1])
+            with col_m1:
+                mes_ag_sel = st.selectbox(
+                    "Mes Operativo:",
+                    options=meses_disp_ag,
+                    index=0,
+                    key="mensual_ag_mes",
+                    on_change=limpiar_descarga,
+                    args=("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre"),
+                )
+                anio_m_ag = int(mes_ag_sel.split("-")[0])
+                mes_m_ag = int(mes_ag_sel.split("-")[1])
+
+            with col_mpais:
+                pais_m_opt = st.selectbox(
+                    "País:",
+                    options=opciones_pais_mensual,
+                    index=1,
+                    key="mensual_ag_pais",
+                    on_change=limpiar_descarga,
+                    args=("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre"),
+                )
+                pais_m_cod = (
+                    None
+                    if pais_m_opt.startswith("TODOS")
+                    else pais_m_opt.split(" - ")[0]
+                )
+
+            agentes_m_filtrados = [
+                ag
+                for ag in agentes_activos_diario
+                if not pais_m_cod
+                or PREFIJO_PAIS.get(limpiar_codigo(ag)[:1], "OTRO") == pais_m_cod
+            ]
+
+            with col_m2:
+                if agentes_m_filtrados:
+                    idx_def_m_ag = (
+                        agentes_m_filtrados.index("3DENEE")
+                        if "3DENEE" in agentes_m_filtrados
+                        else 0
+                    )
+                    ag_mensual_sel = st.selectbox(
+                        "Agente:",
+                        options=agentes_m_filtrados,
+                        index=idx_def_m_ag,
+                        format_func=fmt_ag,
+                        key="mensual_ag_cod",
+                        on_change=limpiar_descarga,
+                        args=("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre"),
+                    )
+                else:
+                    ag_mensual_sel = None
+                    st.selectbox(
+                        "Agente:",
+                        options=["Sin agentes en el país seleccionado"],
+                        disabled=True,
+                        key="mensual_ag_cod_vacio",
+                    )
+
+            with col_m3:
+                st.markdown("<br>", unsafe_allow_html=True)
+                if st.button(
+                    "📄 Generar PDF Mensual Agente",
+                    type="primary",
+                    use_container_width=True,
+                    disabled=not bool(ag_mensual_sel),
+                    key="btn_pdf_mensual_ag",
+                ):
+                    c_m_pdf = obtener_conexion()
+                    try:
+                        asegurar_esquema(c_m_pdf)
+                        ruta_pdf_m = generar_pdf_mensual_agente_cnd(
+                            conn=c_m_pdf,
+                            anio=anio_m_ag,
+                            mes=mes_m_ag,
+                            codigo_agente=ag_mensual_sel,
+                            ruta_logo="logo_cnd.png",
+                            elaborado_por=usuario_actual.get("nombre", ""),
+                        )
+                    finally:
+                        c_m_pdf.close()
+
+                    if os.path.exists(ruta_pdf_m):
+                        with open(ruta_pdf_m, "rb") as f_m:
+                            st.session_state["pdf_mensual_ag_bytes"] = f_m.read()
+                            st.session_state["pdf_mensual_ag_nombre"] = os.path.basename(ruta_pdf_m)
+
+            with col_m4:
+                st.markdown("<br>", unsafe_allow_html=True)
+                if "pdf_mensual_ag_bytes" in st.session_state:
+                    st.download_button(
+                        label=f"⬇️ Descargar {st.session_state['pdf_mensual_ag_nombre']}",
+                        data=st.session_state["pdf_mensual_ag_bytes"],
+                        file_name=st.session_state["pdf_mensual_ag_nombre"],
+                        mime="application/pdf",
+                        use_container_width=True,
+                        key="dl_pdf_mensual_ag",
+                        on_click=limpiar_descarga,
+                        args=("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre"),
+                    )
+
+            if ag_mensual_sel:
+                datos_mensual_prev = cargar_datos_mensuales_agente_cache(anio_m_ag, mes_m_ag, ag_mensual_sel)
+                df_m_prev = datos_mensual_prev["df_resumen"].copy()
+                if not df_m_prev.empty:
+                    fila_tot_m = {"Fecha": "TOTAL"}
+                    for col_m in df_m_prev.columns:
+                        if col_m == "Fecha":
+                            continue
+                        if "(US$/MWh)" in col_m:
+                            col_mwh_ref = col_m.replace("(US$/MWh)", "(MWh)")
+                            tot_m_ref = df_m_prev[col_mwh_ref].sum() if col_mwh_ref in df_m_prev.columns else 0.0
+                            fila_tot_m[col_m] = (
+                                float((df_m_prev[col_m] * df_m_prev[col_mwh_ref]).sum() / tot_m_ref)
+                                if tot_m_ref > 1e-9
+                                else 0.0
+                            )
+                        else:
+                            fila_tot_m[col_m] = float(df_m_prev[col_m].sum())
+                    df_m_prev = pd.concat([df_m_prev, pd.DataFrame([fila_tot_m])], ignore_index=True)
+
+                    fmt_m_cols = {}
+                    for col_m in df_m_prev.columns:
+                        if col_m == "Fecha":
+                            continue
+                        if "Op." in col_m:
+                            fmt_m_cols[col_m] = "{:,.2f}"
+                        else:
+                            fmt_m_cols[col_m] = "{:,.3f}"
+
+                    st.dataframe(
+                        df_m_prev.style.format(fmt_m_cols),
                         use_container_width=True,
                         hide_index=True,
                         height=310,
