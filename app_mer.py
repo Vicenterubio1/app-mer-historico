@@ -118,6 +118,15 @@ def limpiar_descarga(clave_bytes, clave_nombre):
     st.session_state.pop(clave_nombre, None)
 
 
+def _formato_preview_3dec_mwh(df_prev, col_etiqueta):
+    """Formatea toda energía (MWh) a 3 decimales y precios/montos (US$/MWh, Total US$) a 2 decimales."""
+    return {
+        col: ("{:,.3f}" if "(MWh)" in col or "[MWh]" in col else "{:,.2f}")
+        for col in df_prev.columns
+        if col != col_etiqueta
+    }
+
+
 # ==========================================
 # CONTROL DE ACCESO PERSONALIZADO (st.secrets)
 # ==========================================
@@ -1318,17 +1327,8 @@ with tab_reportes:
                             fila_tot_d[col_d] = float(df_d_prev[col_d].sum())
                     df_d_prev = pd.concat([df_d_prev, pd.DataFrame([fila_tot_d])], ignore_index=True)
 
-                    fmt_d_cols = {}
-                    for col_d in df_d_prev.columns:
-                        if col_d == "Hora":
-                            continue
-                        if "Op." in col_d:
-                            fmt_d_cols[col_d] = "{:,.2f}"
-                        else:
-                            fmt_d_cols[col_d] = "{:,.3f}"
-
                     st.dataframe(
-                        df_d_prev.style.format(fmt_d_cols),
+                        df_d_prev.style.format(_formato_preview_3dec_mwh(df_d_prev, "Hora")),
                         use_container_width=True,
                         hide_index=True,
                         height=310,
@@ -1481,17 +1481,8 @@ with tab_reportes:
                             fila_tot_m[col_m] = float(df_m_prev[col_m].sum())
                     df_m_prev = pd.concat([df_m_prev, pd.DataFrame([fila_tot_m])], ignore_index=True)
 
-                    fmt_m_cols = {}
-                    for col_m in df_m_prev.columns:
-                        if col_m == "Fecha":
-                            continue
-                        if "Op." in col_m:
-                            fmt_m_cols[col_m] = "{:,.2f}"
-                        else:
-                            fmt_m_cols[col_m] = "{:,.3f}"
-
                     st.dataframe(
-                        df_m_prev.style.format(fmt_m_cols),
+                        df_m_prev.style.format(_formato_preview_3dec_mwh(df_m_prev, "Fecha")),
                         use_container_width=True,
                         hide_index=True,
                         height=310,
@@ -1619,17 +1610,8 @@ with tab_reportes:
                             fila_tot_t[col_t] = float(df_t_prev[col_t].sum())
                     df_t_prev = pd.concat([df_t_prev, pd.DataFrame([fila_tot_t])], ignore_index=True)
 
-                    fmt_t_cols = {}
-                    for col_t in df_t_prev.columns:
-                        if col_t == "Fecha":
-                            continue
-                        if "Op." in col_t:
-                            fmt_t_cols[col_t] = "{:,.2f}"
-                        else:
-                            fmt_t_cols[col_t] = "{:,.3f}"
-
                     st.dataframe(
-                        df_t_prev.style.format(fmt_t_cols),
+                        df_t_prev.style.format(_formato_preview_3dec_mwh(df_t_prev, "Fecha")),
                         use_container_width=True,
                         hide_index=True,
                         height=310,
