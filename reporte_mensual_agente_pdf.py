@@ -309,19 +309,19 @@ def _calcular_potencia_nodo(anio, mes, mw_base=0.0, horas_disponibles=None):
     return mw_pagar, TARIFA_POTENCIA_6GPANAM, total_usd
 
 
-def _fmt_mw_unidad(val):
+def _fmt_mw_con_unidad(val):
     if abs(val - round(val)) < 1e-9:
         return f"{int(round(val)):,} MW"
     return f"{val:,.3f} MW"
 
 
-def _fmt_tarifa_unidad(val):
+def _fmt_tarifa_con_unidad(val):
     if abs(val - round(val)) < 1e-9:
         return f"{int(round(val)):,} US$/MW"
     return f"{val:,.2f} US$/MW"
 
 
-def _fmt_usd_unidad(val):
+def _fmt_usd_con_unidad(val):
     return f"US$ {val:,.2f}"
 
 
@@ -575,8 +575,8 @@ def generar_pdf_mensual_agente_cnd(
 ):
     """
     Genera el PDF institucional mensual condensado por día (01 al cierre del mes)
-    para el agente seleccionado, incluyendo dos filas de Cargo por Potencia
-    (una por punto de medida: 30 MW y 20 MW) con unidades explícitas.
+    para el agente seleccionado, con fila única de Cargo por Potencia y unidades
+    explícitas (30 MW, 8,780 US$/MW, US$ 263,400.00 / 20 MW, 8,780 US$/MW, US$ 175,600.00).
     """
     datos = construir_datos_mensuales_agente(conn, anio, mes, codigo_agente)
     anio = datos["anio"]
@@ -636,8 +636,8 @@ def generar_pdf_mensual_agente_cnd(
     st_pot_lbl = ParagraphStyle(
         "PotLblMensualAgCND",
         fontName="Helvetica-Bold",
-        fontSize=4.4,
-        leading=5.2,
+        fontSize=4.6,
+        leading=5.4,
         alignment=TA_LEFT,
     )
     st_firma = ParagraphStyle(
@@ -687,7 +687,7 @@ def generar_pdf_mensual_agente_cnd(
     fila2 = [""]
     fila3 = [""]
     spans = [("SPAN", (0, 0), (0, 3))]
-    pesos = [1.35]
+    pesos = [1.30]
     col_idx = 1
 
     if n_comp > 0:
@@ -832,33 +832,34 @@ def generar_pdf_mensual_agente_cnd(
     ])
     data_tabla.append(fila_tot)
 
-    # Dos filas separadas por punto de medida con unidades explícitas
+    # Fila única de Cargo por Potencia con unidades explícitas
+    fila_pot = [Paragraph("Cargo por Potencia", st_pot_lbl)] + [""] * (len(fila_tot) - 1)
+
     pto_1 = _limpiar_str(punto_medida_3183_012).upper() or "3_3183_012"
     pto_2 = _limpiar_str(punto_medida_3310_006).upper() or "3_3310_006"
 
     nodos_potencia = [
-        (f"Cargo por Potencia<br/>{pto_1}", mw_base_3183_012, horas_disp_3183_012, pto_1, ("COPAN", "3_3183_012")),
-        (f"Cargo por Potencia<br/>{pto_2}", mw_base_3310_006, horas_disp_3310_006, pto_2, ("PRADOS", "3_3310_006")),
+        (mw_base_3183_012, horas_disp_3183_012, pto_1, ("COPAN", "3_3183_012")),
+        (mw_base_3310_006, horas_disp_3310_006, pto_2, ("PRADOS", "3_3310_006")),
     ]
 
     indices_usados = set()
-    for idx_n, (etiqueta_pot, mw_b, h_d, cod_nodo, aliases) in enumerate(nodos_potencia):
+    for idx_n, (mw_b, h_d, cod_nodo, aliases) in enumerate(nodos_potencia):
         mw_pagar, valor_unit, total_pot_usd = _calcular_potencia_nodo(
             anio=anio,
             mes=mes,
             mw_base=mw_b,
             horas_disponibles=h_d,
         )
-        fila_pot = [Paragraph(etiqueta_pot, st_pot_lbl)] + [""] * (len(fila_tot) - 1)
 
         idx_match = _buscar_indice_contrato_nodo(compras_cont, cod_nodo, aliases=aliases)
         if idx_match is None or idx_match in indices_usados:
             disponibles = [i for i in range(n_comp) if i not in indices_usados]
             idx_match = disponibles[0] if disponibles else None
 
-        mw_txt = _fmt_mw_unidad(mw_pagar)
-        pu_txt = _fmt_tarifa_unidad(valor_unit)
-        tot_txt = _fmt_usd_unidad(total_pot_usd)
+        mw_txt = _fmt_mw_con_unidad(mw_pagar)
+        pu_txt = _fmt_tarifa_con_unidad(valor_unit)
+        tot_txt = _fmt_usd_con_unidad(total_pot_usd)
 
         if idx_match is not None:
             indices_usados.add(idx_match)
@@ -873,7 +874,7 @@ def generar_pdf_mensual_agente_cnd(
                 fila_pot[base_col + 1] = pu_txt
                 fila_pot[base_col + 2] = tot_txt
 
-        data_tabla.append(fila_pot)
+    data_tabla.append(fila_pot)
 
     suma_pesos = sum(pesos) or 1.0
     col_widths = [ancho_util * (p / suma_pesos) for p in pesos]
@@ -886,17 +887,17 @@ def generar_pdf_mensual_agente_cnd(
         ("BOX", (0, 0), (-1, -1), 0.9, colors.black),
         ("BOX", (0, 0), (-1, 3), 0.9, colors.black),
         ("FONTNAME", (0, 0), (-1, 3), "Helvetica-Bold"),
-        ("FONTNAME", (0, 4), (-1, -4), "Helvetica"),
-        ("FONTNAME", (0, -3), (-1, -1), "Helvetica-Bold"),
+        ("FONTNAME", (0, 4), (-1, -3), "Helvetica"),
+        ("FONTNAME", (0, -2), (-1, -1), "Helvetica-Bold"),
         ("FONTSIZE", (0, 4), (-1, -1), font_cuerpo),
         ("ALIGN", (0, 0), (-1, 3), "CENTER"),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("ALIGN", (0, 4), (0, -3), "CENTER"),
-        ("ALIGN", (0, -2), (0, -1), "LEFT"),
+        ("ALIGN", (0, 4), (0, -2), "CENTER"),
+        ("ALIGN", (0, -1), (0, -1), "LEFT"),
         ("ALIGN", (1, 4), (-1, -1), "RIGHT"),
         ("BACKGROUND", (0, 0), (-1, 3), colors.HexColor("#F8FAFC")),
-        ("BACKGROUND", (0, -3), (-1, -3), colors.HexColor("#EEF2F6")),
-        ("BACKGROUND", (0, -2), (-1, -1), colors.HexColor("#E2E8F0")),
+        ("BACKGROUND", (0, -2), (-1, -2), colors.HexColor("#EEF2F6")),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#E2E8F0")),
         ("TOPPADDING", (0, 0), (-1, 3), 0.9),
         ("BOTTOMPADDING", (0, 0), (-1, 3), 0.9),
         ("TOPPADDING", (0, 4), (-1, -1), 0.7),
