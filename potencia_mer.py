@@ -1,7 +1,9 @@
 import calendar
 import os
 import re
+import unicodedata
 import zipfile
+from datetime import datetime, time
 import pandas as pd
 
 from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres
@@ -67,6 +69,13 @@ def asegurar_tablas_potencia(conn):
     cur.close()
 
 
+def _sin_tildes(texto):
+    if not texto:
+        return ""
+    norm = unicodedata.normalize("NFKD", str(texto))
+    return "".join(ch for ch in norm if not unicodedata.combining(ch))
+
+
 def _limpiar_str(val):
     if val is None or pd.isna(val):
         return ""
@@ -76,15 +85,37 @@ def _limpiar_str(val):
     return "" if s.lower() in ("nan", "none", "null", "<na>") else s
 
 
+def _normalizar_fecha_iso(val):
+    if val is None or pd.isna(val):
+        return ""
+    if isinstance(val, datetime):
+        return val.strftime("%Y-%m-%d")
+    s = _limpiar_str(val)
+    if not s:
+        return ""
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d-%b-%y", "%d-%b-%Y", "%Y/%m/%d", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(s[:19], fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    ts = pd.to_datetime(s, errors="coerce", dayfirst=True)
+    if pd.isna(ts):
+        return ""
+    return ts.strftime("%Y-%m-%d")
+
+
 def _normalizar_periodo_a_hora(val):
     """
     Convierte 'Periodo' (1..24 o '00:00'..'23:00') a 'HH:00:00'.
-    En tablas EOR el periodo 1 suele corresponder a la primera hora del día (00:00:00).
     """
+    if val is None or pd.isna(val):
+        return None
+    if isinstance(val, (datetime, time)):
+        return f"{val.hour:02d}:00:00"
     s = _limpiar_str(val)
     if not s:
         return None
-    m_hm = re.match(r"^(\d{1,2}):(\d{2})", s)
+    m_hm = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", s)
     if m_hm:
         h = int(m_hm.group(1))
         if h == 24:
@@ -282,12 +313,14 @@ def sincronizar_reducciones_desde_zip_o_carpeta(conn, origen_path):
 
 def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=None):
     """
-    Calcula las horas efectivas y los MW a pagar sobre la potencia base (`mw_base`, p.ej. 30 MW o 20 MW):
-    1. Revisa `fact_reduccion_contratos` (`mw_programados` = MW Energía Requerida Inicial,
-       `mw_reducidos` = MW Energía Requerida Final) para aplicar penalización proporcional en esas horas.
-    2. En las horas sin reducción, revisa `fact_contratos_tcp` (retiros 'r') comparando `mw_requerida`
-       contra `mw_predespachados` para obtener la proporción cuando aplique.
-    3. Calcula `mw_pagar = mw_base * (horas_efectivas / horas_totales)` y `total_usd = mw_pagar * 8780`.
+    Calcula automáticamente las horas disponibles/efectivas y los MW a pagar sobre la potencia base:
+    1. Si existen ofertas horarias en `dim_precios_ofertas_horarios` para el nodo/punto del mes,
+       toma la disponibilidad horaria ofertada (`min(1.0, disponibilidad_mw / mw_base)`),
+       aplicando penalización si hubo reducción en `fact_reduccion_contratos`.
+    2. Si no hay ofertas cargadas para ese mes, evalúa `fact_reduccion_contratos` (`mw_reducidos / mw_programados`)
+       y `fact_contratos_tcp` (retiros 'r' de `6GPANAM` en ese punto de medida: `mw_predespachados / mw_requerida`
+       o `mw_declarada / mw_base`).
+    3. Las horas sin registros en ninguna fuente del mes aportan 0.0 horas (no asume 720h por defecto).
     """
     asegurar_tablas_potencia(conn)
     pto = _limpiar_str(punto_medida).upper()
@@ -303,6 +336,7 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
     ultimo_dia = calendar.monthrange(anio_int, mes_int)[1]
     f_ini = f"{anio_int:04d}-{mes_int:02d}-01"
     f_fin = f"{anio_int:04d}-{mes_int:02d}-{ultimo_dia:02d}"
+    prefijo_mes = f"{anio_int:04d}-{mes_int:02d}"
     horas_totales = float(ultimo_dia * 24)
 
     def _safe_rollback():
@@ -349,7 +383,7 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                 fin_h = float(pd.to_numeric(r.get("mw_fin"), errors="coerce") or 0.0)
                 mapa_red[fh] = {"mw_ini": ini_h, "mw_fin": fin_h}
 
-    # 2. Registros de TCP (MW Energía Requerida vs MW Predespachados para retiros 'r')
+    # 2. Registros de TCP (MW Energía Requerida, Declarada y Predespachada para retiros 'r')
     df_tcp = _safe_df(
         """
         SELECT fecha_hora,
@@ -382,35 +416,47 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                     "mw_pred": prev["mw_pred"] + float(pd.to_numeric(r.get("mw_pred"), errors="coerce") or 0.0),
                 }
 
-    # 3. Disponibilidad de ofertas (respaldo si existiera)
+    # 3. Disponibilidad horaria en dim_precios_ofertas_horarios
     nodo_base = MAPA_PTO_NODO_OFERTA.get(pto, _canonizar_nodo(pto))
     nodos_disp_bd = listar_nodos_ofertas_disponibles(conn)
-    candidatos_nodo = expandir_alias_nodo(nodo_base, nodos_disponibles=nodos_disp_bd) or [nodo_base]
+    candidatos_nodo = expandir_alias_nodo(nodo_base, nodos_disponibles=nodos_disp_bd) or ([nodo_base] if nodo_base else [])
+    if pto and pto not in candidatos_nodo:
+        candidatos_nodo.append(pto)
+
+    candidatos_norm = {_sin_tildes(c).upper() for c in candidatos_nodo if c}
     mapa_of = {}
-    if candidatos_nodo:
-        tbl_of = _tabla_ofertas_ref(conn)
-        placeholders = ", ".join(["?"] * len(candidatos_nodo))
-        df_of = _safe_df(
-            f"""
-            SELECT fecha_operacion, hora, disponibilidad_mw
-              FROM {tbl_of}
-             WHERE UPPER(TRIM(COALESCE(nodo, ''))) IN ({placeholders})
-               AND SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) BETWEEN ? AND ?
-            """,
-            candidatos_nodo + [f_ini, f_fin],
-        )
-        if not df_of.empty and "disponibilidad_mw" in df_of.columns:
-            for _, r in df_of.iterrows():
-                f_op = _limpiar_str(r.get("fecha_operacion"))[:10]
-                h_op = _normalizar_periodo_a_hora(r.get("hora")) or _limpiar_str(r.get("hora"))
-                disp = pd.to_numeric(r.get("disponibilidad_mw"), errors="coerce")
-                if f_op and h_op and pd.notna(disp):
-                    mapa_of[f"{f_op} {h_op}"] = max(0.0, float(disp))
+    tbl_of = _tabla_ofertas_ref(conn)
+    df_of = _safe_df(
+        f"""
+        SELECT UPPER(TRIM(COALESCE(nodo, ''))) AS nodo,
+               fecha_operacion,
+               hora,
+               disponibilidad_mw
+          FROM {tbl_of}
+        """,
+        [],
+    )
+    if not df_of.empty and "disponibilidad_mw" in df_of.columns:
+        for _, r in df_of.iterrows():
+            nd_raw = _sin_tildes(_limpiar_str(r.get("nodo"))).upper()
+            nd_can = _canonizar_nodo(nd_raw)
+            if nd_raw not in candidatos_norm and nd_can not in candidatos_norm:
+                continue
+            f_op = _normalizar_fecha_iso(r.get("fecha_operacion"))
+            if not f_op or not f_op.startswith(prefijo_mes):
+                continue
+            h_op = _normalizar_periodo_a_hora(r.get("hora"))
+            disp = pd.to_numeric(r.get("disponibilidad_mw"), errors="coerce")
+            if h_op and pd.notna(disp):
+                fh_of = f"{f_op} {h_op}"
+                mapa_of[fh_of] = max(mapa_of.get(fh_of, 0.0), max(0.0, float(disp)))
 
     # 4. Evaluación hora por hora (00:00:00 a 23:00:00) del mes completo
     horas_efectivas = 0.0
     horas_con_reduccion = 0
+    horas_con_datos = 0
     mwh_reducidos_mes = 0.0
+    conteo_fuentes = {}
     cur = conn.cursor()
 
     try:
@@ -420,11 +466,14 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                 fh = f"{fecha_dia} {h:02d}:00:00"
                 tiene_red = fh in mapa_red
                 tiene_tcp = fh in mapa_tcp
+                tiene_of = fh in mapa_of
 
                 mw_ini_h = mapa_red[fh]["mw_ini"] if tiene_red else 0.0
                 mw_fin_h = mapa_red[fh]["mw_fin"] if tiene_red else 0.0
                 mw_req_h = mapa_tcp[fh]["mw_req"] if tiene_tcp else 0.0
+                mw_decl_h = mapa_tcp[fh]["mw_decl"] if tiene_tcp else 0.0
                 mw_pred_h = mapa_tcp[fh]["mw_pred"] if tiene_tcp else 0.0
+                mw_of_h = mapa_of[fh] if tiene_of else 0.0
 
                 if tiene_red and mw_ini_h > 1e-9:
                     factor = max(0.0, min(1.0, mw_fin_h / mw_ini_h))
@@ -432,19 +481,29 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                         horas_con_reduccion += 1
                         mwh_reducidos_mes += max(0.0, mw_ini_h - mw_fin_h)
                     fuente = "REDUCCION-CONTRATOS"
-                elif tiene_tcp and mw_req_h > 1e-9:
-                    factor = max(0.0, min(1.0, mw_pred_h / mw_req_h))
-                    fuente = "TCP"
-                elif fh in mapa_of and mw_base > 0:
-                    factor = max(0.0, min(1.0, float(mapa_of[fh]) / mw_base))
+                    horas_con_datos += 1
+                elif tiene_of and mw_base > 0:
+                    factor = max(0.0, min(1.0, mw_of_h / mw_base))
                     fuente = "OFERTA"
+                    horas_con_datos += 1
+                elif tiene_tcp and mw_base > 0:
+                    if mw_req_h > 1e-9:
+                        factor = max(0.0, min(1.0, mw_pred_h / mw_req_h))
+                    elif mw_decl_h > 1e-9:
+                        factor = max(0.0, min(1.0, mw_decl_h / mw_base))
+                    else:
+                        factor = max(0.0, min(1.0, mw_pred_h / mw_base))
+                    fuente = "TCP"
+                    horas_con_datos += 1
                 else:
-                    factor = 1.0 if mw_base > 0 else 0.0
-                    fuente = "BASE"
+                    factor = 0.0
+                    fuente = "SIN_DATOS"
 
                 horas_efectivas += factor
+                if fuente != "SIN_DATOS":
+                    conteo_fuentes[fuente] = conteo_fuentes.get(fuente, 0) + 1
 
-                if tiene_red or tiene_tcp or (fh in mapa_of):
+                if tiene_red or tiene_tcp or tiene_of:
                     ejecutar_sql(
                         cur,
                         """
@@ -467,7 +526,7 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                             fh,
                             pto,
                             mw_base,
-                            float(mapa_of.get(fh, 0.0) or 0.0),
+                            mw_of_h,
                             mw_pred_h,
                             mw_fin_h if tiene_red else 0.0,
                             factor,
@@ -480,6 +539,11 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
     finally:
         cur.close()
 
+    fuente_principal = (
+        max(conteo_fuentes.items(), key=lambda kv: kv[1])[0]
+        if conteo_fuentes
+        else "SIN_DATOS"
+    )
     mw_pagar = mw_base * (horas_efectivas / horas_totales) if horas_totales > 0 else 0.0
     total_usd = mw_pagar * TARIFA_POTENCIA_6GPANAM
 
@@ -488,8 +552,10 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
         "mw_base": mw_base,
         "horas_efectivas": round(horas_efectivas, 4),
         "horas_totales": horas_totales,
+        "horas_con_datos": horas_con_datos,
         "horas_con_reduccion": horas_con_reduccion,
         "mwh_reducidos_mes": round(mwh_reducidos_mes, 3),
+        "fuente_principal": fuente_principal,
         "mw_pagar": round(mw_pagar, 4),
         "tarifa_usd_mw": TARIFA_POTENCIA_6GPANAM,
         "total_usd": round(total_usd, 2),
