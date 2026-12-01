@@ -300,8 +300,9 @@ def _formatear_fecha_corta_es(fecha_iso):
 
 def _calcular_potencia_nodo(conn, anio, mes, codigo_nodo, mw_base=0.0, horas_disponibles=None):
     """
-    Calcula automáticamente el cargo por potencia del mes desde BD (fact_potencia_horaria_mer).
-    Si se pasa `horas_disponibles` explícitamente, respeta ese override manual.
+    Calcula automáticamente el cargo por potencia del mes desde BD (fact_potencia_horaria_mer)
+    usando el factor horario con penalización proporcional a MW cuando hay despacho programado.
+    Si se especifica `horas_disponibles`, respeta ese valor manual.
     """
     info_bd = calcular_potencia_mensual_bd(
         conn=conn,
@@ -317,8 +318,8 @@ def _calcular_potencia_nodo(conn, anio, mes, codigo_nodo, mw_base=0.0, horas_dis
 
     if horas_disponibles is not None:
         horas_disp = max(0.0, min(float(horas_disponibles), horas_tot))
-        factor = (horas_disp / horas_tot) if horas_tot > 0 else 1.0
-        mw_pagar = mw_b * factor
+        factor = horas_disp / horas_tot if horas_tot > 0 else 1.0
+        mw_pagar = float(mw_b or 0.0) * factor
         total_usd = mw_pagar * tarifa
         return mw_pagar, tarifa, total_usd
 
@@ -591,8 +592,8 @@ def generar_pdf_mensual_agente_cnd(
 ):
     """
     Genera el PDF institucional mensual condensado por día (01 al cierre del mes)
-    para el agente seleccionado, leyendo automáticamente desde BD el cálculo por
-    periodo horario con penalización proporcional a MW.
+    para el agente seleccionado, con fila única de Cargo por Potencia y unidades
+    explícitas calculadas automáticamente desde BD.
     """
     datos = construir_datos_mensuales_agente(conn, anio, mes, codigo_agente)
     anio = datos["anio"]
