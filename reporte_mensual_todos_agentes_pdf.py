@@ -17,6 +17,10 @@ from reportlab.platypus import (
 )
 
 from db_mer import ejecutar_consulta_df
+from potencia_mer import (
+    TARIFA_POTENCIA_6GPANAM,
+    calcular_potencia_mensual_bd,
+)
 from reporte_diario_agente_pdf import (
     _limpiar_str,
     _asegurar_columnas_diario,
@@ -24,8 +28,6 @@ from reporte_diario_agente_pdf import (
     _crear_logo_cnd_ajustado,
     MESES_LARGO_ES,
 )
-
-TARIFA_POTENCIA_6GPANAM = 8780.00
 
 
 def _obtener_codigos_agentes_nacionales(conn, anio, mes, pais_prefijo="3"):
@@ -83,17 +85,31 @@ def _obtener_codigos_agentes_nacionales(conn, anio, mes, pais_prefijo="3"):
     return sorted(codigos, key=lambda x: (orden_prioridad.get(x, 99), x))
 
 
-def _calcular_potencia_nodo(anio, mes, mw_base=0.0, horas_disponibles=None):
-    horas_tot = float(calendar.monthrange(int(anio), int(mes))[1] * 24)
-    horas_disp = (
-        horas_tot
-        if horas_disponibles is None
-        else max(0.0, min(float(horas_disponibles), horas_tot))
+def _calcular_potencia_nodo(conn, anio, mes, codigo_nodo, mw_base=0.0, horas_disponibles=None):
+    """
+    Calcula automáticamente el cargo por potencia del mes desde BD (fact_potencia_horaria_mer).
+    Si se pasa `horas_disponibles` explícitamente, respeta ese override manual.
+    """
+    info_bd = calcular_potencia_mensual_bd(
+        conn=conn,
+        anio=anio,
+        mes=mes,
+        codigo_nodo=codigo_nodo,
+        mw_base_default=mw_base,
+        tarifa_default=TARIFA_POTENCIA_6GPANAM,
     )
-    factor = horas_disp / horas_tot if horas_tot > 0 else 1.0
-    mw_pagar = float(mw_base or 0.0) * factor
-    total_usd = mw_pagar * TARIFA_POTENCIA_6GPANAM
-    return mw_pagar, TARIFA_POTENCIA_6GPANAM, total_usd
+    mw_b = info_bd["mw_base"]
+    tarifa = info_bd["tarifa"]
+    horas_tot = info_bd["horas_totales"]
+
+    if horas_disponibles is not None:
+        horas_disp = max(0.0, min(float(horas_disponibles), horas_tot))
+        factor = (horas_disp / horas_tot) if horas_tot > 0 else 1.0
+        mw_pagar = mw_b * factor
+        total_usd = mw_pagar * tarifa
+        return mw_pagar, tarifa, total_usd
+
+    return info_bd["mw_pagar"], tarifa, info_bd["total_usd"]
 
 
 def construir_datos_mensuales_todos_agentes(conn, anio, mes, agentes=None, pais_prefijo="3"):
@@ -266,15 +282,15 @@ def generar_pdf_mensual_todos_agentes_cnd(
     ruta_logo="logo_cnd.png",
     elaborado_por="",
     ruta_salida=None,
-    mw_base_3183_012=25.0,
+    mw_base_3183_012=30.0,
     horas_disp_3183_012=None,
-    mw_base_3310_006=25.0,
+    mw_base_3310_006=20.0,
     horas_disp_3310_006=None,
 ):
     """
     Genera el PDF institucional en UNA SOLA HOJA condensando por día las transacciones
-    de todos los agentes nacionales (ej. 3DENEE y 3GENEE), incluyendo potencia separada
-    para 6GPANAM 3_3183_012 y 6GPANAM 3_3310_006 después de TOTAL.
+    de todos los agentes nacionales (ej. 3DENEE y 3GENEE), leyendo automáticamente desde BD
+    el cálculo por periodo horario con penalización proporcional a MW.
     """
     datos = construir_datos_mensuales_todos_agentes(
         conn, anio, mes, agentes=agentes, pais_prefijo=pais_prefijo
@@ -483,15 +499,13 @@ def generar_pdf_mensual_todos_agentes_cnd(
         ])
     data_tabla.append(fila_tot)
 
-    # Filas separadas de Cargo por Potencia para 6GPANAM 3_3183_012 y 6GPANAM 3_3310_006
     idx_ag_pot = next((i for i, a in enumerate(lista_ag) if "3DENEE" in a), 0)
     base_ag_col = 1 + (idx_ag_pot * 8)
 
-    # Colocar 3_3183_012 en compras oportunidad de 3DENEE y 3_3310_006 en ventas oportunidad de 3DENEE
-    # para que ambos nodos queden visualmente separados en distintas columnas de la tabla
     slots_potencia = [
         (
             "Cargo por Potencia 6GPANAM 3_3183_012",
+            "3_3183_012",
             mw_base_3183_012,
             horas_disp_3183_012,
             base_ag_col + 2,
@@ -500,6 +514,7 @@ def generar_pdf_mensual_todos_agentes_cnd(
         ),
         (
             "Cargo por Potencia 6GPANAM 3_3310_006",
+            "3_3310_006",
             mw_base_3310_006,
             horas_disp_3310_006,
             base_ag_col + 5,
@@ -508,10 +523,12 @@ def generar_pdf_mensual_todos_agentes_cnd(
         ),
     ]
 
-    for etiqueta_pot, mw_b, h_d, col_mw, col_pu, col_tot in slots_potencia:
+    for etiqueta_pot, cod_nodo, mw_b, h_d, col_mw, col_pu, col_tot in slots_potencia:
         mw_pagar, valor_unit, total_pot_usd = _calcular_potencia_nodo(
+            conn=conn,
             anio=anio_int,
             mes=mes_int,
+            codigo_nodo=cod_nodo,
             mw_base=mw_b,
             horas_disponibles=h_d,
         )
