@@ -26,8 +26,10 @@ from ofertas_mer import (
     obtener_mapa_precios_ofertas,
     obtener_mapa_asociaciones_ofertas,
 )
-
-TARIFA_POTENCIA_6GPANAM = 8780.00
+from potencia_mer import (
+    TARIFA_POTENCIA_6GPANAM,
+    calcular_potencia_mensual_bd,
+)
 
 MESES_CORTO_ES = {
     1: "Ene",
@@ -296,17 +298,31 @@ def _formatear_fecha_corta_es(fecha_iso):
     return f"{dt.day:02d}-{MESES_CORTO_ES[dt.month]}-{str(dt.year)[2:]}"
 
 
-def _calcular_potencia_nodo(anio, mes, mw_base=0.0, horas_disponibles=None):
-    horas_tot = float(calendar.monthrange(int(anio), int(mes))[1] * 24)
-    horas_disp = (
-        horas_tot
-        if horas_disponibles is None
-        else max(0.0, min(float(horas_disponibles), horas_tot))
+def _calcular_potencia_nodo(conn, anio, mes, codigo_nodo, mw_base=0.0, horas_disponibles=None):
+    """
+    Calcula automáticamente el cargo por potencia del mes desde BD (fact_potencia_horaria_mer).
+    Si se pasa `horas_disponibles` explícitamente, respeta ese override manual.
+    """
+    info_bd = calcular_potencia_mensual_bd(
+        conn=conn,
+        anio=anio,
+        mes=mes,
+        codigo_nodo=codigo_nodo,
+        mw_base_default=mw_base,
+        tarifa_default=TARIFA_POTENCIA_6GPANAM,
     )
-    factor = horas_disp / horas_tot if horas_tot > 0 else 1.0
-    mw_pagar = float(mw_base or 0.0) * factor
-    total_usd = mw_pagar * TARIFA_POTENCIA_6GPANAM
-    return mw_pagar, TARIFA_POTENCIA_6GPANAM, total_usd
+    mw_b = info_bd["mw_base"]
+    tarifa = info_bd["tarifa"]
+    horas_tot = info_bd["horas_totales"]
+
+    if horas_disponibles is not None:
+        horas_disp = max(0.0, min(float(horas_disponibles), horas_tot))
+        factor = (horas_disp / horas_tot) if horas_tot > 0 else 1.0
+        mw_pagar = mw_b * factor
+        total_usd = mw_pagar * tarifa
+        return mw_pagar, tarifa, total_usd
+
+    return info_bd["mw_pagar"], tarifa, info_bd["total_usd"]
 
 
 def _fmt_mw_con_unidad(val):
@@ -575,8 +591,8 @@ def generar_pdf_mensual_agente_cnd(
 ):
     """
     Genera el PDF institucional mensual condensado por día (01 al cierre del mes)
-    para el agente seleccionado, con fila única de Cargo por Potencia y unidades
-    explícitas (30 MW, 8,780 US$/MW, US$ 263,400.00 / 20 MW, 8,780 US$/MW, US$ 175,600.00).
+    para el agente seleccionado, leyendo automáticamente desde BD el cálculo por
+    periodo horario con penalización proporcional a MW.
     """
     datos = construir_datos_mensuales_agente(conn, anio, mes, codigo_agente)
     anio = datos["anio"]
@@ -832,7 +848,6 @@ def generar_pdf_mensual_agente_cnd(
     ])
     data_tabla.append(fila_tot)
 
-    # Fila única de Cargo por Potencia con unidades explícitas
     fila_pot = [Paragraph("Cargo por Potencia", st_pot_lbl)] + [""] * (len(fila_tot) - 1)
 
     pto_1 = _limpiar_str(punto_medida_3183_012).upper() or "3_3183_012"
@@ -846,8 +861,10 @@ def generar_pdf_mensual_agente_cnd(
     indices_usados = set()
     for idx_n, (mw_b, h_d, cod_nodo, aliases) in enumerate(nodos_potencia):
         mw_pagar, valor_unit, total_pot_usd = _calcular_potencia_nodo(
+            conn=conn,
             anio=anio,
             mes=mes,
+            codigo_nodo=cod_nodo,
             mw_base=mw_b,
             horas_disponibles=h_d,
         )
