@@ -80,6 +80,20 @@ def _limpiar_str(val):
     return s
 
 
+def _normalizar_hora_corta(val):
+    s = _limpiar_str(val)
+    if not s:
+        return "00"
+    m = re.search(r"(?:^|\s|T)(\d{1,2})(?::\d{2})?", s)
+    if m:
+        h = int(m.group(1))
+        if h == 24:
+            h = 23
+        if 0 <= h <= 23:
+            return f"{h:02d}"
+    return "00"
+
+
 def _variantes_nodo_estricto(codigo):
     """Variantes normalizadas (sin tildes) de un nodo/punto sin promediar distintos nodos."""
     c = _sin_tildes(_limpiar_str(codigo)).upper()
@@ -300,30 +314,45 @@ def _formatear_fecha_corta_es(fecha_iso):
 
 def _calcular_potencia_nodo(conn, anio, mes, codigo_nodo, mw_base=0.0, horas_disponibles=None):
     """
-    Calcula automáticamente el cargo por potencia del mes desde BD (fact_potencia_horaria_mer)
-    usando el factor horario con penalización proporcional a MW cuando hay despacho programado.
-    Si se especifica `horas_disponibles`, respeta ese valor manual.
+    Calcula automáticamente el cargo por potencia del mes desde BD integrando
+    ofertas, TCP y REDUCCION-CONTRATOS. Si se especifica `horas_disponibles`,
+    respeta ese valor manual.
     """
-    info_bd = calcular_potencia_mensual_bd(
-        conn=conn,
-        anio=anio,
-        mes=mes,
-        codigo_nodo=codigo_nodo,
-        mw_base_default=mw_base,
-        tarifa_default=TARIFA_POTENCIA_6GPANAM,
-    )
-    mw_b = info_bd["mw_base"]
-    tarifa = info_bd["tarifa"]
-    horas_tot = info_bd["horas_totales"]
+    anio_i = int(anio)
+    mes_i = int(mes)
+    horas_tot = float(calendar.monthrange(anio_i, mes_i)[1] * 24)
+    mw_b = float(mw_base or 0.0)
+    tarifa = float(TARIFA_POTENCIA_6GPANAM)
 
     if horas_disponibles is not None:
         horas_disp = max(0.0, min(float(horas_disponibles), horas_tot))
         factor = horas_disp / horas_tot if horas_tot > 0 else 1.0
-        mw_pagar = float(mw_b or 0.0) * factor
+        mw_pagar = mw_b * factor
         total_usd = mw_pagar * tarifa
         return mw_pagar, tarifa, total_usd
 
-    return info_bd["mw_pagar"], tarifa, info_bd["total_usd"]
+    try:
+        info_bd = calcular_potencia_mensual_bd(
+            conn=conn,
+            anio=anio_i,
+            mes=mes_i,
+            punto_medida=codigo_nodo,
+            mw_base_default=mw_b,
+        )
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        info_bd = {}
+
+    if not isinstance(info_bd, dict):
+        return mw_b, tarifa, mw_b * tarifa
+
+    mw_pagar = float(info_bd.get("mw_pagar", mw_b) or 0.0)
+    tarifa_bd = float(info_bd.get("tarifa_usd_mw", tarifa) or tarifa)
+    total_usd = float(info_bd.get("total_usd", mw_pagar * tarifa_bd) or 0.0)
+    return mw_pagar, tarifa_bd, total_usd
 
 
 def _fmt_mw_con_unidad(val):
@@ -370,7 +399,7 @@ def construir_datos_mensuales_agente(conn, anio, mes, codigo_agente):
         df_tcp = ejecutar_consulta_df(
             """
             SELECT fecha_operacion,
-                   strftime('%H', fecha_hora) AS hora_str,
+                   fecha_hora,
                    LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
                    UPPER(TRIM(COALESCE(agente_contraparte, ''))) AS contraparte,
                    TRIM(COALESCE(punto_medida, '')) AS punto,
@@ -378,7 +407,7 @@ def construir_datos_mensuales_agente(conn, anio, mes, codigo_agente):
                    LOWER(TRIM(COALESCE(tipo_oferta, ''))) AS tipo_oferta,
                    COALESCE(mw_predespachados, 0.0) AS mwh
             FROM fact_contratos_tcp
-            WHERE fecha_operacion BETWEEN ? AND ?
+            WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) BETWEEN ? AND ?
               AND UPPER(TRIM(codigo_agente)) = ?
               AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
             """,
@@ -393,7 +422,7 @@ def construir_datos_mensuales_agente(conn, anio, mes, codigo_agente):
         df_tcp = pd.DataFrame(
             columns=[
                 "fecha_operacion",
-                "hora_str",
+                "fecha_hora",
                 "tipo",
                 "contraparte",
                 "punto",
@@ -411,7 +440,7 @@ def construir_datos_mensuales_agente(conn, anio, mes, codigo_agente):
                    COALESCE(precio_exante, 0.0) AS precio,
                    COALESCE(mw_predespachados, 0.0) AS mwh
             FROM fact_oportunidad_top
-            WHERE fecha_operacion BETWEEN ? AND ?
+            WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) BETWEEN ? AND ?
               AND UPPER(TRIM(codigo_agente)) = ?
               AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
             """,
@@ -437,7 +466,7 @@ def construir_datos_mensuales_agente(conn, anio, mes, codigo_agente):
             if f_str not in op_compra_mwh:
                 continue
 
-            h_raw = _limpiar_str(r.get("hora_str")).zfill(2)[:2]
+            h_raw = _normalizar_hora_corta(r.get("fecha_hora"))
             tipo = _limpiar_str(r.get("tipo")).lower()
             cp = _limpiar_str(r.get("contraparte")).upper() or "SIN_CP"
             punto = _limpiar_str(r.get("punto")).upper()
