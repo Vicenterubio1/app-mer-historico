@@ -105,9 +105,7 @@ def _normalizar_fecha_iso(val):
 
 
 def _normalizar_periodo_a_hora(val):
-    """
-    Convierte 'Periodo' (1..24 o '00:00'..'23:00') a 'HH:00:00'.
-    """
+    """Convierte 'Periodo' (1..24 o '00:00'..'23:00') a 'HH:00:00'."""
     if val is None or pd.isna(val):
         return None
     if isinstance(val, (datetime, time)):
@@ -142,11 +140,7 @@ def _fh_clave(val):
 
 
 def parsear_y_guardar_reduccion_contratos(conn, xl_file, fecha_operacion, codigo_osom, pais):
-    """
-    Lee la hoja 'REDUCCION-CONTRATOS' de un archivo PUB004-*.xlsx y guarda:
-    - mw_programados = MW Energía Requerida Inicial
-    - mw_reducidos   = MW Energía Requerida Final (cuando existe; si no, reducción)
-    """
+    """Lee la hoja 'REDUCCION-CONTRATOS' de un archivo PUB004-*.xlsx."""
     asegurar_tablas_potencia(conn)
     hoja_red = None
     for nombre in xl_file.sheet_names:
@@ -277,10 +271,7 @@ def parsear_y_guardar_reduccion_contratos(conn, xl_file, fecha_operacion, codigo
 
 
 def sincronizar_reducciones_desde_zip_o_carpeta(conn, origen_path):
-    """
-    Permite poblar `fact_reduccion_contratos` desde un archivo .zip o carpeta de PUB004-*.xlsx
-    sin necesidad de reingestar todo si ya está cargado.
-    """
+    """Puebla `fact_reduccion_contratos` desde un .zip o carpeta de PUB004-*.xlsx."""
     asegurar_tablas_potencia(conn)
     total = 0
     if os.path.isfile(origen_path) and origen_path.lower().endswith(".zip"):
@@ -312,15 +303,7 @@ def sincronizar_reducciones_desde_zip_o_carpeta(conn, origen_path):
 
 
 def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=None):
-    """
-    Calcula automáticamente las horas disponibles/efectivas y los MW a pagar sobre la potencia base:
-    1. Si existen ofertas horarias en `dim_precios_ofertas_horarios` para el nodo/punto del mes,
-       toma la disponibilidad horaria ofertada (`min(1.0, disponibilidad_mw / mw_base)`).
-    2. Si no hay ofertas cargadas para ese mes, evalúa `fact_reduccion_contratos` (`mw_reducidos / mw_programados`)
-       y `fact_contratos_tcp` (retiros 'r' de `6GPANAM` en ese punto de medida: `mw_predespachados / mw_requerida`
-       o `mw_declarada / mw_base`).
-    3. Las horas sin registros en ninguna fuente del mes aportan 0.0 horas.
-    """
+    """Calcula horas efectivas y MW a pagar mensuales desde Ofertas, TCP y Reducción de Contratos."""
     asegurar_tablas_potencia(conn)
     pto = _limpiar_str(punto_medida).upper()
 
@@ -352,7 +335,6 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
             _safe_rollback()
             return pd.DataFrame()
 
-    # 1. Reducciones de contrato (MW Energía Requerida Inicial y Final)
     like_pto = f"%{pto}%" if pto else "%"
     df_red = _safe_df(
         """
@@ -382,7 +364,6 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                 fin_h = float(pd.to_numeric(r.get("mw_fin"), errors="coerce") or 0.0)
                 mapa_red[fh] = {"mw_ini": ini_h, "mw_fin": fin_h}
 
-    # 2. Registros de TCP (MW Energía Requerida, Declarada y Predespachada para retiros 'r')
     df_tcp = _safe_df(
         """
         SELECT fecha_hora,
@@ -415,7 +396,6 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                     "mw_pred": prev["mw_pred"] + float(pd.to_numeric(r.get("mw_pred"), errors="coerce") or 0.0),
                 }
 
-    # 3. Disponibilidad horaria en dim_precios_ofertas_horarios
     nodo_base = MAPA_PTO_NODO_OFERTA.get(pto, _canonizar_nodo(pto))
     nodos_disp_bd = listar_nodos_ofertas_disponibles(conn)
     candidatos_nodo = expandir_alias_nodo(nodo_base, nodos_disponibles=nodos_disp_bd) or ([nodo_base] if nodo_base else [])
@@ -450,7 +430,6 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                 fh_of = f"{f_op} {h_op}"
                 mapa_of[fh_of] = max(mapa_of.get(fh_of, 0.0), max(0.0, float(disp)))
 
-    # 4. Evaluación hora por hora (00:00:00 a 23:00:00) del mes completo
     horas_efectivas = 0.0
     horas_con_reduccion = 0
     horas_con_datos = 0
