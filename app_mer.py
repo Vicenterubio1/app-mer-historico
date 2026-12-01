@@ -166,8 +166,8 @@ def _construir_filas_cargo_potencia_6gpanam(
 ):
     """
     Construye las dos filas de 'Cargo por Potencia' (una por punto de medida) con unidades:
-- Fila 1: 30 MW | 8,780 US$/MW | US$ 263,400.00
-- Fila 2: 20 MW | 8,780 US$/MW | US$ 175,600.00
+    - Fila 1: 30 MW | 8,780 US$/MW | US$ 263,400.00
+    - Fila 2: 20 MW | 8,780 US$/MW | US$ 175,600.00
     """
     horas_tot = max(float(horas_totales_mes or 1.0), 1.0)
     valor_unitario = TARIFA_POTENCIA_6GPANAM_USD_MW_MES
@@ -277,8 +277,10 @@ def cargar_horas_potencia_bd_cache(anio, mes, pto_1, mw_1, pto_2, mw_2):
 
 def _sincronizar_horas_input(clave_widget, horas_bd):
     """Mantiene sincronizado el valor por defecto del input de horas cuando cambia el mes o se recalculan horas en BD."""
-    if clave_widget not in st.session_state:
-        st.session_state[clave_widget] = float(horas_bd)
+    val_bd = float(horas_bd or 0.0)
+    val_actual = float(st.session_state.get(clave_widget, 0.0)) if clave_widget in st.session_state else None
+    if val_actual is None or (val_actual <= 2.0 and val_bd > 2.0):
+        st.session_state[clave_widget] = val_bd
 
 
 def _obtener_precios_contratos_desde_ofertas(conn, fecha_inicio=None, fecha_fin=None):
@@ -1785,10 +1787,10 @@ with tab_reportes:
                             ruta_logo="logo_cnd.png",
                             elaborado_por=usuario_actual.get("nombre", ""),
                             mw_base_3183_012=mw_base_1_m_ag,
-                            horas_disp_3183_012=None,
+                            horas_disp_3183_012=horas_disp_1_m_ag,
                             punto_medida_3183_012=pto_medida_1_m_ag,
                             mw_base_3310_006=mw_base_2_m_ag,
-                            horas_disp_3310_006=None,
+                            horas_disp_3310_006=horas_disp_2_m_ag,
                             punto_medida_3310_006=pto_medida_2_m_ag,
                         )
                     finally:
@@ -2037,10 +2039,10 @@ with tab_reportes:
                             ruta_logo="logo_cnd.png",
                             elaborado_por=usuario_actual.get("nombre", ""),
                             mw_base_3183_012=mw_base_1_t_ag,
-                            horas_disp_3183_012=None,
+                            horas_disp_3183_012=horas_disp_1_t_ag,
                             punto_medida_3183_012=pto_medida_1_t_ag,
                             mw_base_3310_006=mw_base_2_t_ag,
-                            horas_disp_3310_006=None,
+                            horas_disp_3310_006=horas_disp_2_t_ag,
                             punto_medida_3310_006=pto_medida_2_t_ag,
                         )
                     finally:
@@ -3127,9 +3129,9 @@ if es_admin and tab_ingesta is not None:
         st.subheader("Cargar Predespachos Regionales (PUB004-*.zip)")
         st.markdown("""
         Arrastra aquí los archivos `.zip` descargados del EOR (máx. 25 MB por archivo). El sistema detectará automáticamente:
-- **Nuevos días operativos** (`[NUEVO]`)
-- **Modificaciones o redespachos** publicados más tarde (`[UPDATE]`), reemplazando las versiones obsoletas.
-- **Archivos ya existentes o más antiguos** (`[SKIP]`), omitiéndolos para proteger las versiones vigentes.
+        - **Nuevos días operativos** (`[NUEVO]`)
+        - **Modificaciones o redespachos** publicados más tarde (`[UPDATE]`), reemplazando las versiones obsoletas.
+        - **Archivos ya existentes o más antiguos** (`[SKIP]`), omitiéndolos para proteger las versiones vigentes.
         """)
 
         archivos_subidos = st.file_uploader(
