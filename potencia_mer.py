@@ -1,3 +1,218 @@
+import calendar
+import re
+import pandas as pd
+
+from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres
+from ofertas_mer import _canonizar_nodo, expandir_alias_nodo, listar_nodos_ofertas_disponibles
+
+TARIFA_POTENCIA_6GPANAM = 8780.0  # US$/MW-mes
+
+DEFAULT_CONTRATOS_6GPANAM = {
+    "3_3183_012": 30.0,  # Copán
+    "3_3310_006": 20.0,  # Prados
+}
+
+MAPA_PTO_NODO_OFERTA = {
+    "3_3183_012": "COPAN",
+    "3_3310_006": "PRADOS",
+}
+
+
+def _tabla_ofertas_ref(conn):
+    return "mer.dim_precios_ofertas_horarios" if es_postgres(conn) else "dim_precios_ofertas_horarios"
+
+
+def asegurar_tablas_potencia(conn):
+    """Garantiza las tablas para el cálculo de cargo por potencia desde TCP, Ofertas y REDUCCION-CONTRATOS."""
+    cur = conn.cursor()
+    ejecutar_sql(
+        cur,
+        """
+        CREATE TABLE IF NOT EXISTS fact_reduccion_contratos (
+            fecha_operacion TEXT NOT NULL,
+            fecha_hora TEXT NOT NULL,
+            codigo_osom TEXT NOT NULL,
+            pais TEXT,
+            codigo_agente TEXT,
+            agente_contraparte TEXT,
+            codigo_contrato TEXT,
+            punto_medida TEXT,
+            mw_programados DOUBLE PRECISION DEFAULT 0,
+            mw_reducidos DOUBLE PRECISION DEFAULT 0,
+            motivo TEXT DEFAULT '',
+            PRIMARY KEY (fecha_hora, codigo_osom, codigo_agente, agente_contraparte, codigo_contrato, punto_medida)
+        )
+        """,
+    )
+    ejecutar_sql(
+        cur,
+        """
+        CREATE TABLE IF NOT EXISTS fact_potencia_horaria_mer (
+            fecha_operacion TEXT NOT NULL,
+            fecha_hora TEXT NOT NULL,
+            punto_medida TEXT NOT NULL,
+            mw_contrato DOUBLE PRECISION DEFAULT 0,
+            mw_ofertados DOUBLE PRECISION DEFAULT 0,
+            mw_tcp DOUBLE PRECISION DEFAULT 0,
+            mw_reducidos DOUBLE PRECISION DEFAULT 0,
+            factor_disponibilidad DOUBLE PRECISION DEFAULT 1.0,
+            fuente TEXT DEFAULT 'TCP+OFERTAS',
+            PRIMARY KEY (fecha_hora, punto_medida)
+        )
+        """,
+    )
+    conn.commit()
+    cur.close()
+
+
+def _limpiar_str(val):
+    if val is None or pd.isna(val):
+        return ""
+    s = str(val).strip()
+    if s.endswith(".0"):
+        s = s[:-2]
+    return "" if s.lower() in ("nan", "none", "null", "<na>") else s
+
+
+def _normalizar_hora(val):
+    s = _limpiar_str(val)
+    if not s:
+        return None
+    m = re.search(r"(\d{1,2})", s)
+    if not m:
+        return None
+    h = int(m.group(1))
+    if h == 24:
+        h = 23
+    return f"{h:02d}:00:00" if 0 <= h <= 23 else None
+
+
+def parsear_y_guardar_reduccion_contratos(conn, xl_file, fecha_operacion, codigo_osom, pais):
+    """
+    Lee la hoja 'REDUCCION-CONTRATOS' de un archivo PUB004-*.xlsx si existe y actualiza
+    fact_reduccion_contratos para la fecha operativa y OSO dado.
+    """
+    asegurar_tablas_potencia(conn)
+    hoja_red = None
+    for nombre in xl_file.sheet_names:
+        norm = nombre.upper().replace(" ", "").replace("_", "-")
+        if "REDUCCION" in norm and "CONTRATO" in norm:
+            hoja_red = nombre
+            break
+
+    cur = conn.cursor()
+    ejecutar_sql(
+        cur,
+        "DELETE FROM fact_reduccion_contratos WHERE fecha_operacion = ? AND codigo_osom = ?",
+        (fecha_operacion, codigo_osom),
+    )
+
+    if not hoja_red:
+        conn.commit()
+        cur.close()
+        return 0
+
+    df_raw = pd.read_excel(xl_file, sheet_name=hoja_red, header=None)
+    if df_raw.empty:
+        conn.commit()
+        cur.close()
+        return 0
+
+    fila_header = None
+    for idx, row in df_raw.iterrows():
+        vals = [_limpiar_str(v).upper() for v in row.tolist()]
+        if any("HORA" in v or "PERIODO" in v for v in vals) and any(
+            "CONTRATO" in v or "AGENTE" in v or "REDUC" in v for v in vals
+        ):
+            fila_header = idx
+            break
+
+    if fila_header is None:
+        conn.commit()
+        cur.close()
+        return 0
+
+    df = pd.read_excel(xl_file, sheet_name=hoja_red, header=fila_header)
+    df.columns = [_limpiar_str(c).upper() for c in df.columns]
+
+    def _buscar_col(patrones):
+        for c in df.columns:
+            for p in patrones:
+                if p in c:
+                    return c
+        return None
+
+    col_hora = _buscar_col(["HORA", "PERIODO"])
+    col_ag = _buscar_col(["AGENTE NACIONAL", "AGENTE", "COMPRADOR", "RECEPTOR"])
+    col_cp = _buscar_col(["CONTRAPARTE", "VENDEDOR", "SUMINISTRADOR"])
+    col_cto = _buscar_col(["CONTRATO", "CODIGO CF", "CF"])
+    col_pto = _buscar_col(["NODO", "PUNTO", "MEDIDA"])
+    col_prog = _buscar_col(["PROGRAMAD", "DECLARAD", "INICIAL"])
+    col_red = _buscar_col(["REDUC", "RECORT", "LIMITA", "MW RED"])
+    col_mot = _buscar_col(["MOTIVO", "CAUSA", "OBSERV"])
+
+    if not col_hora:
+        conn.commit()
+        cur.close()
+        return 0
+
+    insertados = 0
+    for _, r in df.iterrows():
+        hora_str = _normalizar_hora(r.get(col_hora))
+        if not hora_str:
+            continue
+
+        ag = _limpiar_str(r.get(col_ag)).upper() if col_ag else ""
+        cp = _limpiar_str(r.get(col_cp)).upper() if col_cp else ""
+        cto = _limpiar_str(r.get(col_cto)).upper() if col_cto else ""
+        pto = _limpiar_str(r.get(col_pto)).upper() if col_pto else ""
+        mot = _limpiar_str(r.get(col_mot)) if col_mot else ""
+
+        mw_prog = pd.to_numeric(r.get(col_prog), errors="coerce") if col_prog else 0.0
+        mw_red = pd.to_numeric(r.get(col_red), errors="coerce") if col_red else 0.0
+        mw_prog = 0.0 if pd.isna(mw_prog) else abs(float(mw_prog))
+        mw_red = 0.0 if pd.isna(mw_red) else abs(float(mw_red))
+
+        if mw_red <= 1e-9 and not cto and not cp:
+            continue
+
+        fecha_hora = f"{fecha_operacion} {hora_str}"
+        ejecutar_sql(
+            cur,
+            """
+            INSERT INTO fact_reduccion_contratos (
+                fecha_operacion, fecha_hora, codigo_osom, pais,
+                codigo_agente, agente_contraparte, codigo_contrato, punto_medida,
+                mw_programados, mw_reducidos, motivo
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (fecha_hora, codigo_osom, codigo_agente, agente_contraparte, codigo_contrato, punto_medida)
+            DO UPDATE SET
+                mw_programados = excluded.mw_programados,
+                mw_reducidos = excluded.mw_reducidos,
+                motivo = excluded.motivo
+            """,
+            (
+                fecha_operacion,
+                fecha_hora,
+                codigo_osom,
+                pais,
+                ag,
+                cp,
+                cto,
+                pto,
+                mw_prog,
+                mw_red,
+                mot,
+            ),
+        )
+        insertados += 1
+
+    conn.commit()
+    cur.close()
+    return insertados
+
+
 def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=None):
     """
     Calcula las horas efectivas disponibles y el cargo por potencia mensual para un punto de medida
@@ -21,15 +236,18 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
     f_fin = f"{anio_int:04d}-{mes_int:02d}-{ultimo_dia:02d}"
     horas_totales = float(ultimo_dia * 24)
 
+    def _safe_rollback():
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+
     def _safe_df(sql, params):
         try:
             df_res = ejecutar_consulta_df(sql, conn, params=list(params))
             return df_res if isinstance(df_res, pd.DataFrame) else pd.DataFrame()
         except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
+            _safe_rollback()
             return pd.DataFrame()
 
     # 1. Disponibilidad cargada en dim_precios_ofertas_horarios
@@ -58,7 +276,7 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                 if f_op and h_op and pd.notna(disp):
                     mapa_of[f"{f_op} {h_op}"] = max(0.0, float(disp))
 
-    # 2. Registros de TCP para 6GPANAM
+    # 2. Registros de TCP para 6GPANAM asociados al punto/nodo del contrato
     df_tcp = _safe_df(
         """
         SELECT SUBSTR(TRIM(CAST(fecha_hora AS TEXT)), 1, 19) AS fh_norm,
@@ -71,11 +289,11 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
            AND (
                UPPER(TRIM(COALESCE(punto_medida, ''))) = ?
                OR UPPER(TRIM(COALESCE(codigo_nodo, ''))) = ?
-               OR UPPER(TRIM(COALESCE(tipo_contrato, ''))) = 'CF'
+               OR UPPER(TRIM(COALESCE(punto_medida_contraparte, ''))) = ?
            )
          GROUP BY SUBSTR(TRIM(CAST(fecha_hora AS TEXT)), 1, 19)
         """,
-        [f_ini, f_fin, pto, pto],
+        [f_ini, f_fin, pto, pto, pto],
     )
     mapa_tcp = {}
     if not df_tcp.empty:
@@ -88,7 +306,7 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                     "mw_pred": float(pd.to_numeric(r.get("mw_pred"), errors="coerce") or 0.0),
                 }
 
-    # 3. Reducciones de contrato en REDUCCION-CONTRATOS
+    # 3. Reducciones de contrato en REDUCCION-CONTRATOS para el punto/contraparte
     df_red = _safe_df(
         """
         SELECT SUBSTR(TRIM(CAST(fecha_hora AS TEXT)), 1, 19) AS fh_norm,
@@ -96,9 +314,11 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
           FROM fact_reduccion_contratos
          WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) BETWEEN ? AND ?
            AND (
-               UPPER(TRIM(COALESCE(agente_contraparte, ''))) = '6GPANAM'
-               OR UPPER(TRIM(COALESCE(punto_medida, ''))) = ?
-               OR UPPER(TRIM(COALESCE(codigo_contrato, ''))) LIKE 'CF%'
+               UPPER(TRIM(COALESCE(punto_medida, ''))) = ?
+               OR (
+                   UPPER(TRIM(COALESCE(agente_contraparte, ''))) = '6GPANAM'
+                   AND COALESCE(TRIM(punto_medida), '') = ''
+               )
            )
          GROUP BY SUBSTR(TRIM(CAST(fecha_hora AS TEXT)), 1, 19)
         """,
@@ -131,11 +351,11 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                     disp_of = float(mapa_of[fh] or 0.0)
                     disp_h = min(disp_of, mw_base) if mw_base > 0 else disp_of
                     disp_neta = max(0.0, disp_h - mw_red_h)
-                    factor = (disp_neta / mw_base) if mw_base > 0 else 1.0
+                    factor = (disp_neta / mw_base) if mw_base > 0 else 0.0
                     fuente = "OFERTA+REDUCCION" if mw_red_h > 0 else "OFERTA"
                 else:
                     disp_neta = max(0.0, mw_base - mw_red_h) if mw_base > 0 else 0.0
-                    factor = (disp_neta / mw_base) if mw_base > 0 else 1.0
+                    factor = (disp_neta / mw_base) if mw_base > 0 else 0.0
                     if mw_red_h > 0 and tiene_tcp:
                         fuente = "TCP+REDUCCION"
                     elif mw_red_h > 0:
@@ -183,10 +403,7 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                     )
         conn.commit()
     except Exception:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
+        _safe_rollback()
     finally:
         cur.close()
 
