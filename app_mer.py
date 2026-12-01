@@ -1,388 +1,1861 @@
 import os
+
+import re
+
 import calendar
-from datetime import date, datetime
+
+import unicodedata
+
+from datetime import datetime
+
 import pandas as pd
-import streamlit as st
 
-from db_mer import (
-    obtener_conexion,
-    ejecutar_consulta_df,
-    es_postgres,
+
+
+from reportlab.lib import colors
+
+from reportlab.lib.pagesizes import letter, landscape
+
+from reportlab.lib.units import mm
+
+from reportlab.lib.styles import ParagraphStyle
+
+from reportlab.lib.enums import TA_CENTER, TA_LEFT
+
+from reportlab.platypus import (
+
+SimpleDocTemplate,
+
+Table,
+
+TableStyle,
+
+Paragraph,
+
+Spacer,
+
+Image,
+
 )
+
+from reportlab.lib.utils import ImageReader
+
+
+
+from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres
+
 from catalogo_oficial_mer import DIRECTORIO_AGENTES_MER
-from potencia_mer import (
-    TARIFA_POTENCIA_6GPANAM,
-    asegurar_tablas_potencia,
-    parsear_predespacho_semanal,
-    parsear_disponibilidad_semanal,
-    guardar_potencia_horaria_semana,
-    calcular_potencia_mensual_bd,
-)
-from reporte_mensual_agente_pdf import (
-    construir_datos_mensuales_agente,
-    generar_pdf_mensual_agente_cnd,
-)
-from reporte_mensual_todos_agentes_pdf import (
-    construir_datos_mensuales_todos_agentes,
-    generar_pdf_mensual_todos_agentes_cnd,
+
+from ofertas_mer import (
+
+obtener_mapa_precios_ofertas,
+
+obtener_mapa_asociaciones_ofertas,
+
 )
 
-MESES_ES = {
-    1: "Enero",
-    2: "Febrero",
-    3: "Marzo",
-    4: "Abril",
-    5: "Mayo",
-    6: "Junio",
-    7: "Julio",
-    8: "Agosto",
-    9: "Septiembre",
-    10: "Octubre",
-    11: "Noviembre",
-    12: "Diciembre",
+
+
+TARIFA_POTENCIA_6GPANAM = 8780.00
+
+
+
+MESES_CORTO_ES = {
+
+1: "Ene",
+
+2: "Feb",
+
+3: "Mar",
+
+4: "Abr",
+
+5: "May",
+
+6: "Jun",
+
+7: "Jul",
+
+8: "Ago",
+
+9: "Sep",
+
+10: "Oct",
+
+11: "Nov",
+
+12: "Dic",
+
 }
 
 
-def _limpiar_texto(val):
-    if val is None or pd.isna(val):
-        return ""
-    s = str(val).strip()
-    if s.lower() in ("nan", "none", "null", "<na>"):
-        return ""
-    return s
+
+MESES_LARGO_ES = {
+
+1: "Enero",
+
+2: "Febrero",
+
+3: "Marzo",
+
+4: "Abril",
+
+5: "Mayo",
+
+6: "Junio",
+
+7: "Julio",
+
+8: "Agosto",
+
+9: "Septiembre",
+
+10: "Octubre",
+
+11: "Noviembre",
+
+12: "Diciembre",
+
+}
 
 
-def _inicializar_entorno(conn):
-    """Prepara tablas de potencia y limpia cualquier transacción pendiente."""
-    try:
-        conn.rollback()
-    except Exception:
-        pass
-    asegurar_tablas_potencia(conn)
 
 
-def _obtener_agentes_disponibles(conn):
-    agentes = {
-        _limpiar_texto(cod).upper(): _limpiar_texto(nom)
-        for cod, (nom, _) in DIRECTORIO_AGENTES_MER.items()
-        if _limpiar_texto(cod)
-    }
-    try:
-        df_cat = ejecutar_consulta_df(
-            "SELECT codigo_agente, nombre_agente FROM dim_catalogo_agentes",
-            conn,
-        )
-        for _, r in df_cat.iterrows():
-            cod = _limpiar_texto(r.get("codigo_agente")).upper()
-            nom = _limpiar_texto(r.get("nombre_agente"))
-            if cod:
-                agentes[cod] = nom or agentes.get(cod, cod)
-    except Exception:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
 
-    if not agentes:
-        agentes = {
-            "3DENEE": "ENEE Distribuidora",
-            "3GENEE": "ENEE Generación",
-        }
-    return dict(sorted(agentes.items(), key=lambda x: x[0]))
+def _sin_tildes(texto):
+
+if not texto:
+
+return ""
+
+norm = unicodedata.normalize("NFKD", str(texto))
+
+return "".join(ch for ch in norm if not unicodedata.combining(ch))
 
 
-def _lunes_semana_actual(ref_date=None):
-    d = ref_date or date.today()
-    offset = d.weekday()  # Lunes = 0
-    return date.fromordinal(d.toordinal() - offset)
 
 
-def main():
-    st.set_page_config(
-        page_title="MER — Liquidación y Potencia 6GPANAM",
-        layout="wide",
-    )
 
-    st.title("Mercado Eléctrico Regional (MER) — Reportes Mensuales y Potencia")
-    st.caption(
-        "Cálculo automático de cargo por potencia por periodo horario con penalización "
-        "proporcional a los MW cuando hay despacho programado."
-    )
+def _limpiar_str(val):
 
-    conn = None
-    try:
-        conn = obtener_conexion()
-        _inicializar_entorno(conn)
-    except Exception as e:
-        st.error(f"Error al inicializar la conexión con la base de datos: {e}")
-        st.stop()
+if val is None or pd.isna(val):
 
-    agentes_dict = _obtener_agentes_disponibles(conn)
-    codigos_agentes = list(agentes_dict.keys())
+return ""
 
-    # Barra lateral: selección de periodo y firma
-    with st.sidebar:
-        st.header("Parámetros del Reporte")
-        hoy = date.today()
-        anio_sel = st.number_input(
-            "Año",
-            min_value=2020,
-            max_value=2035,
-            value=hoy.year,
-            step=1,
-            key="anio_mensual_sel",
-        )
-        mes_sel = st.selectbox(
-            "Mes",
-            options=list(MESES_ES.keys()),
-            format_func=lambda m: f"{m:02d} - {MESES_ES[m]}",
-            index=hoy.month - 1,
-            key="mes_mensual_sel",
-        )
+s = str(val).strip()
 
-        default_ag_idx = (
-            codigos_agentes.index("3DENEE")
-            if "3DENEE" in codigos_agentes
-            else 0
-        )
-        agente_sel = st.selectbox(
-            "Agente (Reporte individual)",
-            options=codigos_agentes,
-            format_func=lambda c: f"{c} - {agentes_dict.get(c, c)}",
-            index=default_ag_idx,
-            key="agente_mensual_sel",
-        )
+if s.lower() in ("nan", "none", "null", "<na>"):
 
-        elaborado_por = st.text_input(
-            "Elaborado por (firma en PDF)",
-            value=st.session_state.get("elaborado_por_mer", ""),
-            key="elaborado_por_mer",
-        )
-        ruta_logo = "logo_cnd.png" if os.path.exists("logo_cnd.png") else ""
+return ""
 
-        st.divider()
-        st.subheader("Potencia Mensual en BD")
-        res_3183 = calcular_potencia_mensual_bd(
-            conn, int(anio_sel), int(mes_sel), "3_3183_012", mw_base_default=30.0
-        )
-        res_3310 = calcular_potencia_mensual_bd(
-            conn, int(anio_sel), int(mes_sel), "3_3310_006", mw_base_default=20.0
-        )
-        st.metric(
-            "6GPANAM 3_3183_012 (Copán)",
-            f"US$ {res_3183['total_usd']:,.2f}",
-            delta=f"{res_3183['mw_pagar']:,.3f} MW (Factor {res_3183['factor_mes']:.4f})",
-        )
-        st.metric(
-            "6GPANAM 3_3310_006 (Prados)",
-            f"US$ {res_3310['total_usd']:,.2f}",
-            delta=f"{res_3310['mw_pagar']:,.3f} MW (Factor {res_3310['factor_mes']:.4f})",
-        )
+if s.endswith(".0"):
 
-    tab_pot, tab_ag, tab_todos = st.tabs([
-        "1. Carga Semanal Potencia (BD)",
-        "2. Informe Mensual por Agente",
-        "3. Consolidado Agentes Nacionales",
-    ])
+s = s[:-2]
 
-    # Pestaña 1: Carga semanal de Predespacho y Disponibilidad hacia BD
-    with tab_pot:
-        st.subheader("Registro Semanal de Predespacho y Disponibilidad en Base de Datos")
-        st.markdown(
-            "Sube el **Predespacho Semanal** (`Predes. Semanal`, de lunes a domingo) y los "
-            "archivos de **Disponibilidad** (`FORMATO SEMANAL`). Las horas sin despacho programado "
-            "(`MW = 0`) no penalizan; las horas con despacho (`MW > 0`) penalizan proporcionalmente "
-            "si la disponibilidad es menor a lo predespachado."
-        )
-
-        col_f, _ = st.columns([1, 2])
-        with col_f:
-            lunes_def = _lunes_semana_actual(date(int(anio_sel), int(mes_sel), 1))
-            fecha_lunes = st.date_input(
-                "Lunes de inicio de la semana",
-                value=lunes_def,
-                key="fecha_lunes_potencia",
-            )
-
-        arch_pred = st.file_uploader(
-            "Predespacho Semanal (.xlsx — hoja 'Predes. Semanal')",
-            type=["xlsx", "xls"],
-            key="uploader_pred_semanal",
-        )
-
-        c1, c2 = st.columns(2)
-        with c1:
-            arch_disp_prados = st.file_uploader(
-                "Disponibilidad Prados / 3_3310_006 (.xlsx — 'FORMATO SEMANAL')",
-                type=["xlsx", "xls"],
-                key="uploader_disp_prados",
-            )
-        with c2:
-            arch_disp_copan = st.file_uploader(
-                "Disponibilidad Copán / 3_3183_012 (.xlsx — 'FORMATO SEMANAL')",
-                type=["xlsx", "xls"],
-                key="uploader_disp_copan",
-            )
-
-        if st.button("Guardar en Base de Datos y Recalcular", type="primary", key="btn_guardar_pot_bd"):
-            if arch_pred is None:
-                st.warning("Debes seleccionar el archivo de Predespacho Semanal antes de guardar.")
-            else:
-                try:
-                    df_pred = parsear_predespacho_semanal(arch_pred, fecha_lunes.strftime("%Y-%m-%d"))
-                    df_dp = (
-                        parsear_disponibilidad_semanal(arch_disp_prados)
-                        if arch_disp_prados is not None
-                        else None
-                    )
-                    df_dc = (
-                        parsear_disponibilidad_semanal(arch_disp_copan)
-                        if arch_disp_copan is not None
-                        else None
-                    )
-                    guardar_potencia_horaria_semana(conn, df_pred, df_dp, df_dc)
-                    st.success(
-                        f"Semana iniciando el {fecha_lunes.strftime('%Y-%m-%d')} guardada en BD "
-                        f"({len(df_pred)} horas procesadas por nodo)."
-                    )
-                    st.rerun()
-                except Exception as exc:
-                    try:
-                        conn.rollback()
-                    except Exception:
-                        pass
-                    st.error(f"Error al procesar o guardar en BD: {exc}")
-
-        st.divider()
-        st.subheader(f"Resumen Automático del Mes — {MESES_ES[int(mes_sel)]} {int(anio_sel)}")
-
-        ultimo_dia = calendar.monthrange(int(anio_sel), int(mes_sel))[1]
-        f_ini = f"{int(anio_sel):04d}-{int(mes_sel):02d}-01"
-        f_fin = f"{int(anio_sel):04d}-{int(mes_sel):02d}-{ultimo_dia:02d}"
-
-        res_c = calcular_potencia_mensual_bd(conn, int(anio_sel), int(mes_sel), "3_3183_012", mw_base_default=30.0)
-        res_p = calcular_potencia_mensual_bd(conn, int(anio_sel), int(mes_sel), "3_3310_006", mw_base_default=20.0)
-
-        df_res_pot = pd.DataFrame([
-            {
-                "Nodo / Punto": "3_3183_012 (6GPANAM COPÁN)",
-                "MW Base": f"{res_c['mw_base']:,.3f} MW",
-                "Horas Efectivas / Mes": f"{res_c['horas_efectivas']:,.2f} / {res_c['horas_totales']:,.0f}",
-                "Factor Mes": f"{res_c['factor_mes']:.6f}",
-                "MW a Pagar": f"{res_c['mw_pagar']:,.3f} MW",
-                "Tarifa": f"{res_c['tarifa']:,.2f} US$/MW",
-                "Cargo Potencia (US$)": f"US$ {res_c['total_usd']:,.2f}",
-            },
-            {
-                "Nodo / Punto": "3_3310_006 (6GPANAM PRADOS)",
-                "MW Base": f"{res_p['mw_base']:,.3f} MW",
-                "Horas Efectivas / Mes": f"{res_p['horas_efectivas']:,.2f} / {res_p['horas_totales']:,.0f}",
-                "Factor Mes": f"{res_p['factor_mes']:.6f}",
-                "MW a Pagar": f"{res_p['mw_pagar']:,.3f} MW",
-                "Tarifa": f"{res_p['tarifa']:,.2f} US$/MW",
-                "Cargo Potencia (US$)": f"US$ {res_p['total_usd']:,.2f}",
-            },
-        ])
-        st.dataframe(df_res_pot, width="stretch", hide_index=True)
-
-        try:
-            df_h_mes = ejecutar_consulta_df(
-                """
-                SELECT fecha_operacion, hora_str, codigo_nodo, mw_predespacho, mw_disponible, factor_hora
-                FROM fact_potencia_horaria_mer
-                WHERE fecha_operacion BETWEEN ? AND ?
-                ORDER BY fecha_operacion, hora_str, codigo_nodo
-                """,
-                conn,
-                params=[f_ini, f_fin],
-            )
-            if not df_h_mes.empty:
-                with st.expander(f"Ver detalle horario registrado en BD ({len(df_h_mes)} filas)"):
-                    st.dataframe(df_h_mes, width="stretch", hide_index=True)
-        except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-
-    # Pestaña 2: Informe Mensual por Agente
-    with tab_ag:
-        st.subheader(f"Informe Mensual por Agente — {agente_sel}")
-        try:
-            datos_ag = construir_datos_mensuales_agente(
-                conn, int(anio_sel), int(mes_sel), agente_sel
-            )
-            st.dataframe(datos_ag["df_resumen"], width="stretch", hide_index=True)
-
-            if st.button("Generar PDF Mensual del Agente", key="btn_pdf_agente"):
-                os.makedirs("reportes_generados", exist_ok=True)
-                salida_pdf = os.path.join(
-                    "reportes_generados",
-                    f"Informe_Mensual_{agente_sel}_{int(anio_sel):04d}{int(mes_sel):02d}.pdf",
-                )
-                generar_pdf_mensual_agente_cnd(
-                    conn=conn,
-                    anio=int(anio_sel),
-                    mes=int(mes_sel),
-                    codigo_agente=agente_sel,
-                    ruta_logo=ruta_logo,
-                    elaborado_por=elaborado_por,
-                    ruta_salida=salida_pdf,
-                )
-                with open(salida_pdf, "rb") as f_pdf:
-                    st.download_button(
-                        label="Descargar PDF Mensual del Agente",
-                        data=f_pdf.read(),
-                        file_name=os.path.basename(salida_pdf),
-                        mime="application/pdf",
-                        key="dl_pdf_agente",
-                    )
-        except Exception as exc:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            st.error(f"Error al construir el informe mensual del agente: {exc}")
-
-    # Pestaña 3: Consolidado Mensual de Agentes Nacionales
-    with tab_todos:
-        st.subheader("Informe Mensual Consolidado — Agentes Nacionales")
-        try:
-            datos_todos = construir_datos_mensuales_todos_agentes(
-                conn, int(anio_sel), int(mes_sel), pais_prefijo="3"
-            )
-            st.dataframe(datos_todos["df_resumen"], width="stretch", hide_index=True)
-
-            if st.button("Generar PDF Consolidado Nacional", key="btn_pdf_todos"):
-                os.makedirs("reportes_generados", exist_ok=True)
-                salida_todos = os.path.join(
-                    "reportes_generados",
-                    f"Informe_Mensual_Nacionales_{int(anio_sel):04d}{int(mes_sel):02d}.pdf",
-                )
-                generar_pdf_mensual_todos_agentes_cnd(
-                    conn=conn,
-                    anio=int(anio_sel),
-                    mes=int(mes_sel),
-                    pais_prefijo="3",
-                    ruta_logo=ruta_logo,
-                    elaborado_por=elaborado_por,
-                    ruta_salida=salida_todos,
-                )
-                with open(salida_todos, "rb") as f_pdf:
-                    st.download_button(
-                        label="Descargar PDF Consolidado Nacional",
-                        data=f_pdf.read(),
-                        file_name=os.path.basename(salida_todos),
-                        mime="application/pdf",
-                        key="dl_pdf_todos",
-                    )
-        except Exception as exc:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            st.error(f"Error al construir el informe consolidado: {exc}")
+return s
 
 
-if __name__ == "__main__":
-    main()
+
+
+
+def _variantes_nodo_estricto(codigo):
+
+"""Variantes normalizadas (sin tildes) de un nodo/punto sin promediar distintos nodos."""
+
+c = _sin_tildes(_limpiar_str(codigo)).upper()
+
+if not c:
+
+return []
+
+variantes = [c]
+
+sin_sep = re.sub(r"[^A-Z0-9]", "", c)
+
+if sin_sep and sin_sep not in variantes:
+
+variantes.append(sin_sep)
+
+con_guion = re.sub(r"[^A-Z0-9]+", "_", c).strip("_")
+
+if con_guion and con_guion not in variantes:
+
+variantes.append(con_guion)
+
+return variantes
+
+
+
+
+
+def _resolver_nodo_objetivo(tipo, contraparte, punto, mapa_asociaciones):
+
+"""Resuelve el nodo de oferta asociado a un registro de contrato."""
+
+t_low = _sin_tildes(_limpiar_str(tipo)).lower()
+
+cp = _sin_tildes(_limpiar_str(contraparte)).upper()
+
+pto = _sin_tildes(_limpiar_str(punto)).upper()
+
+
+
+candidatos = [
+
+f"{t_low}|{cp}|{pto}".upper(),
+
+f"{cp}|{pto}".upper(),
+
+pto,
+
+cp,
+
+]
+
+if isinstance(mapa_asociaciones, dict):
+
+for k in candidatos:
+
+if k and k in mapa_asociaciones and mapa_asociaciones[k]:
+
+return _sin_tildes(_limpiar_str(mapa_asociaciones[k])).upper()
+
+return pto
+
+
+
+
+
+def _asegurar_columnas_mensual(conn):
+
+"""Garantiza compatibilidad de columnas en fact_contratos_tcp y fact_oportunidad_top."""
+
+try:
+
+conn.rollback()
+
+except Exception:
+
+pass
+
+
+
+cur = conn.cursor()
+
+try:
+
+if es_postgres(conn):
+
+cur.execute(
+
+"""
+
+SELECT column_name
+
+FROM information_schema.columns
+
+WHERE table_schema = 'mer'
+
+AND table_name = 'fact_contratos_tcp'
+
+"""
+
+)
+
+cols_tcp = {r[0].lower() for r in cur.fetchall()}
+
+if "punto_medida" not in cols_tcp:
+
+ejecutar_sql(cur, "ALTER TABLE fact_contratos_tcp ADD COLUMN punto_medida TEXT DEFAULT ''")
+
+
+
+cur.execute(
+
+"""
+
+SELECT column_name
+
+FROM information_schema.columns
+
+WHERE table_schema = 'mer'
+
+AND table_name = 'fact_oportunidad_top'
+
+"""
+
+)
+
+cols_top = {r[0].lower() for r in cur.fetchall()}
+
+if "precio_exante" not in cols_top:
+
+ejecutar_sql(cur, "ALTER TABLE fact_oportunidad_top ADD COLUMN precio_exante REAL DEFAULT 0.0")
+
+else:
+
+cur.execute("PRAGMA table_info(fact_contratos_tcp)")
+
+cols_tcp = {str(r[1]).lower() for r in cur.fetchall()}
+
+if "punto_medida" not in cols_tcp:
+
+ejecutar_sql(cur, "ALTER TABLE fact_contratos_tcp ADD COLUMN punto_medida TEXT DEFAULT ''")
+
+
+
+cur.execute("PRAGMA table_info(fact_oportunidad_top)")
+
+cols_top = {str(r[1]).lower() for r in cur.fetchall()}
+
+if "precio_exante" not in cols_top:
+
+ejecutar_sql(cur, "ALTER TABLE fact_oportunidad_top ADD COLUMN precio_exante REAL DEFAULT 0.0")
+
+
+
+conn.commit()
+
+except Exception:
+
+try:
+
+conn.rollback()
+
+except Exception:
+
+pass
+
+finally:
+
+cur.close()
+
+
+
+
+
+def _obtener_mapa_agentes(conn):
+
+mapa = {
+
+_limpiar_str(cod).upper(): _limpiar_str(nom)
+
+for cod, (nom, _) in DIRECTORIO_AGENTES_MER.items()
+
+}
+
+try:
+
+df_ag = ejecutar_consulta_df(
+
+"SELECT codigo_agente, nombre_agente FROM dim_catalogo_agentes",
+
+conn,
+
+)
+
+for _, r in df_ag.iterrows():
+
+cod = _limpiar_str(r.get("codigo_agente")).upper()
+
+nom = _limpiar_str(r.get("nombre_agente"))
+
+if cod and nom:
+
+mapa[cod] = nom
+
+except Exception:
+
+try:
+
+conn.rollback()
+
+except Exception:
+
+pass
+
+return mapa
+
+
+
+
+
+def _indexar_ofertas_mensual(por_fh_raw, por_h_raw):
+
+"""Indexa ofertas por variante de nodo sin calcular promedios entre nodos distintos."""
+
+por_fh = {}
+
+por_h = {}
+
+
+
+if isinstance(por_fh_raw, dict):
+
+for (nodo, f_op, h_str), pr in por_fh_raw.items():
+
+try:
+
+val = float(pr or 0.0)
+
+except Exception:
+
+continue
+
+nodo_u = _sin_tildes(_limpiar_str(nodo)).upper()
+
+f_clean = _limpiar_str(f_op)[:10]
+
+h_clean = _limpiar_str(h_str)
+
+if len(h_clean) == 2 and h_clean.isdigit():
+
+h_clean = f"{h_clean}:00"
+
+for var in _variantes_nodo_estricto(nodo_u):
+
+if f_clean and h_clean:
+
+por_fh[(var, f_clean, h_clean)] = val
+
+if h_clean and (var, h_clean) not in por_h:
+
+por_h[(var, h_clean)] = val
+
+
+
+if isinstance(por_h_raw, dict):
+
+for (nodo, h_str), pr in por_h_raw.items():
+
+try:
+
+val = float(pr or 0.0)
+
+except Exception:
+
+continue
+
+nodo_u = _sin_tildes(_limpiar_str(nodo)).upper()
+
+h_clean = _limpiar_str(h_str)
+
+if len(h_clean) == 2 and h_clean.isdigit():
+
+h_clean = f"{h_clean}:00"
+
+for var in _variantes_nodo_estricto(nodo_u):
+
+if h_clean and (var, h_clean) not in por_h:
+
+por_h[(var, h_clean)] = val
+
+
+
+return {"por_fh": por_fh, "por_h": por_h}
+
+
+
+
+
+def _obtener_mapa_precios_ofertas_mensual(conn, f_ini, f_fin):
+
+"""Consulta dim_precios_ofertas_horarios para el rango mensual."""
+
+try:
+
+por_fh_raw, por_h_raw = obtener_mapa_precios_ofertas(
+
+conn, fecha_inicio=f_ini, fecha_fin=f_fin
+
+)
+
+if not por_fh_raw and not por_h_raw:
+
+por_fh_raw, por_h_raw = obtener_mapa_precios_ofertas(conn)
+
+except Exception:
+
+try:
+
+conn.rollback()
+
+except Exception:
+
+pass
+
+por_fh_raw, por_h_raw = {}, {}
+
+
+
+return _indexar_ofertas_mensual(por_fh_raw, por_h_raw)
+
+
+
+
+
+def _resolver_precio_registro_mensual(tipo, contraparte, punto, fecha_str, hora_str, mapa_ofertas, mapa_asociaciones):
+
+"""Resuelve el precio en US$/MWh para un registro diario/horario usando el nodo asociado."""
+
+h_raw = str(hora_str or "00").replace(":00", "").strip().zfill(2)[:2]
+
+h_full = f"{h_raw}:00"
+
+nodo_obj = _resolver_nodo_objetivo(tipo, contraparte, punto, mapa_asociaciones)
+
+vars_nodo = _variantes_nodo_estricto(nodo_obj)
+
+
+
+p_fh = mapa_ofertas.get("por_fh") or {}
+
+p_h = mapa_ofertas.get("por_h") or {}
+
+
+
+for v in vars_nodo:
+
+if fecha_str and h_raw and (v, fecha_str, h_full) in p_fh:
+
+return float(p_fh[(v, fecha_str, h_full)] or 0.0)
+
+if fecha_str and h_raw and (v, fecha_str, h_raw) in p_fh:
+
+return float(p_fh[(v, fecha_str, h_raw)] or 0.0)
+
+for v in vars_nodo:
+
+if h_raw and (v, h_full) in p_h:
+
+return float(p_h[(v, h_full)] or 0.0)
+
+if h_raw and (v, h_raw) in p_h:
+
+return float(p_h[(v, h_raw)] or 0.0)
+
+
+
+return 0.0
+
+
+
+
+
+def _crear_logo_cnd_ajustado(ruta_logo, alto_objetivo=11.5 * mm, max_ancho=56 * mm):
+
+if not ruta_logo or not os.path.exists(ruta_logo):
+
+return ""
+
+try:
+
+ir = ImageReader(ruta_logo)
+
+iw, ih = ir.getSize()
+
+if not iw or not ih:
+
+return ""
+
+aspecto = float(iw) / float(ih)
+
+h = float(alto_objetivo)
+
+w = h * aspecto
+
+if w > float(max_ancho):
+
+w = float(max_ancho)
+
+h = w / aspecto
+
+img = Image(ruta_logo, width=w, height=h)
+
+img.hAlign = "LEFT"
+
+return img
+
+except Exception:
+
+return ""
+
+
+
+
+
+def _formatear_fecha_corta_es(fecha_iso):
+
+dt = datetime.strptime(str(fecha_iso)[:10], "%Y-%m-%d")
+
+return f"{dt.day:02d}-{MESES_CORTO_ES[dt.month]}-{str(dt.year)[2:]}"
+
+
+
+
+
+def _calcular_potencia_nodo(anio, mes, mw_base=0.0, horas_disponibles=None):
+
+horas_tot = float(calendar.monthrange(int(anio), int(mes))[1] * 24)
+
+horas_disp = (
+
+horas_tot
+
+if horas_disponibles is None
+
+else max(0.0, min(float(horas_disponibles), horas_tot))
+
+)
+
+factor = horas_disp / horas_tot if horas_tot > 0 else 1.0
+
+mw_pagar = float(mw_base or 0.0) * factor
+
+total_usd = mw_pagar * TARIFA_POTENCIA_6GPANAM
+
+return mw_pagar, TARIFA_POTENCIA_6GPANAM, total_usd
+
+
+
+
+
+def _fmt_mw_con_unidad(val):
+
+if abs(val - round(val)) < 1e-9:
+
+return f"{int(round(val)):,} MW"
+
+return f"{val:,.3f} MW"
+
+
+
+
+
+def _fmt_tarifa_con_unidad(val):
+
+if abs(val - round(val)) < 1e-9:
+
+return f"{int(round(val)):,} US$/MW"
+
+return f"{val:,.2f} US$/MW"
+
+
+
+
+
+def _fmt_usd_con_unidad(val):
+
+return f"US$ {val:,.2f}"
+
+
+
+
+
+def construir_datos_mensuales_agente(conn, anio, mes, codigo_agente):
+
+"""
+
+Construye la estructura condensada por día (01 al último día del mes) de un agente:
+
+Contratos agrupados por (tipo_transaccion ['r'|'i'], agente_contraparte, punto_medida),
+incluyendo MWh, US$/MWh y Total US$ por día
+
+Compras y Ventas de Oportunidad (MWh, US$/MWh, Total US$), incluyendo flexibilidad de ENEE
+"""
+
+_asegurar_columnas_mensual(conn)
+
+
+
+anio = int(anio)
+
+mes = int(mes)
+
+ag_cod = _limpiar_str(codigo_agente).upper()
+
+mapa_ag = _obtener_mapa_agentes(conn)
+
+nombre_agente = mapa_ag.get(ag_cod) or ag_cod
+
+es_enee = "ENEE" in ag_cod
+
+
+
+ultimo_dia = calendar.monthrange(anio, mes)[1]
+
+fechas_iso = [f"{anio:04d}-{mes:02d}-{d:02d}" for d in range(1, ultimo_dia + 1)]
+
+f_ini = fechas_iso[0]
+
+f_fin = fechas_iso[-1]
+
+
+
+mapa_ofertas = _obtener_mapa_precios_ofertas_mensual(conn, f_ini, f_fin)
+
+mapa_asociaciones = obtener_mapa_asociaciones_ofertas(conn)
+
+
+
+try:
+
+df_tcp = ejecutar_consulta_df(
+
+"""
+
+SELECT fecha_operacion,
+
+strftime('%H', fecha_hora) AS hora_str,
+
+LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
+
+UPPER(TRIM(COALESCE(agente_contraparte, ''))) AS contraparte,
+
+TRIM(COALESCE(punto_medida, '')) AS punto,
+
+UPPER(TRIM(COALESCE(tipo_contrato, ''))) AS tipo_contrato,
+
+LOWER(TRIM(COALESCE(tipo_oferta, ''))) AS tipo_oferta,
+
+COALESCE(mw_predespachados, 0.0) AS mwh
+
+FROM fact_contratos_tcp
+
+WHERE fecha_operacion BETWEEN ? AND ?
+
+AND UPPER(TRIM(codigo_agente)) = ?
+
+AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
+
+""",
+
+conn,
+
+params=[f_ini, f_fin, ag_cod],
+
+)
+
+except Exception:
+
+try:
+
+conn.rollback()
+
+except Exception:
+
+pass
+
+df_tcp = pd.DataFrame(
+
+columns=[
+
+"fecha_operacion",
+
+"hora_str",
+
+"tipo",
+
+"contraparte",
+
+"punto",
+
+"tipo_contrato",
+
+"tipo_oferta",
+
+"mwh",
+
+]
+
+)
+
+
+
+try:
+
+df_top = ejecutar_consulta_df(
+
+"""
+
+SELECT fecha_operacion,
+
+LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
+
+COALESCE(precio_exante, 0.0) AS precio,
+
+COALESCE(mw_predespachados, 0.0) AS mwh
+
+FROM fact_oportunidad_top
+
+WHERE fecha_operacion BETWEEN ? AND ?
+
+AND UPPER(TRIM(codigo_agente)) = ?
+
+AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
+
+""",
+
+conn,
+
+params=[f_ini, f_fin, ag_cod],
+
+)
+
+except Exception:
+
+try:
+
+conn.rollback()
+
+except Exception:
+
+pass
+
+df_top = pd.DataFrame(columns=["fecha_operacion", "tipo", "precio", "mwh"])
+
+
+
+contratos_map = {}
+
+op_compra_mwh = {f: 0.0 for f in fechas_iso}
+
+op_compra_monto = {f: 0.0 for f in fechas_iso}
+
+op_venta_mwh = {f: 0.0 for f in fechas_iso}
+
+op_venta_monto = {f: 0.0 for f in fechas_iso}
+
+
+
+if not df_tcp.empty:
+
+for _, r in df_tcp.iterrows():
+
+f_str = _limpiar_str(r.get("fecha_operacion"))[:10]
+
+if f_str not in op_compra_mwh:
+
+continue
+
+
+
+h_raw = _limpiar_str(r.get("hora_str")).zfill(2)[:2]
+
+tipo = _limpiar_str(r.get("tipo")).lower()
+
+cp = _limpiar_str(r.get("contraparte")).upper() or "SIN_CP"
+
+punto = _limpiar_str(r.get("punto")).upper()
+
+t_cont = _limpiar_str(r.get("tipo_contrato")).upper()
+
+t_of = _limpiar_str(r.get("tipo_oferta")).lower()
+
+mwh = float(r.get("mwh") or 0.0)
+
+
+
+es_flex = es_enee and tipo == "i" and t_cont == "CNFFF" and t_of == "o.i. flexibilidad"
+
+if es_flex:
+
+op_venta_mwh[f_str] += abs(mwh)
+
+continue
+
+
+
+if tipo not in ("r", "i"):
+
+continue
+
+
+
+clave = (tipo, cp, punto)
+
+if clave not in contratos_map:
+
+contratos_map[clave] = {
+
+"tipo": tipo,
+
+"contraparte": cp,
+
+"nombre_contraparte": mapa_ag.get(cp) or cp,
+
+"punto": punto,
+
+"nodo_oferta": _resolver_nodo_objetivo(tipo, cp, punto, mapa_asociaciones),
+
+"valores": {ff: 0.0 for ff in fechas_iso},
+
+"montos": {ff: 0.0 for ff in fechas_iso},
+
+}
+
+
+
+pr_reg = _resolver_precio_registro_mensual(
+
+tipo=tipo,
+
+contraparte=cp,
+
+punto=punto,
+
+fecha_str=f_str,
+
+hora_str=h_raw,
+
+mapa_ofertas=mapa_ofertas,
+
+mapa_asociaciones=mapa_asociaciones,
+
+)
+
+contratos_map[clave]["valores"][f_str] += mwh
+
+contratos_map[clave]["montos"][f_str] += mwh * pr_reg
+
+
+
+if not df_top.empty:
+
+for _, r in df_top.iterrows():
+
+f_str = _limpiar_str(r.get("fecha_operacion"))[:10]
+
+if f_str not in op_compra_mwh:
+
+continue
+
+
+
+tipo = _limpiar_str(r.get("tipo")).lower()
+
+mwh = float(r.get("mwh") or 0.0)
+
+precio = float(r.get("precio") or 0.0)
+
+monto = mwh * precio
+
+
+
+if tipo == "r":
+
+op_compra_mwh[f_str] += mwh
+
+op_compra_monto[f_str] += monto
+
+elif tipo == "i":
+
+op_venta_mwh[f_str] += mwh
+
+op_venta_monto[f_str] += monto
+
+
+
+compras_cont = sorted(
+
+[v for k, v in contratos_map.items() if k[0] == "r"],
+
+key=lambda x: (x["contraparte"], x["punto"]),
+
+)
+
+ventas_cont = sorted(
+
+[v for k, v in contratos_map.items() if k[0] == "i"],
+
+key=lambda x: (x["contraparte"], x["punto"]),
+
+)
+
+
+
+filas_df = []
+
+for f_str in fechas_iso:
+
+fila = {"Fecha": f_str}
+
+for idx, c_item in enumerate(compras_cont, start=1):
+
+base = f"Comp. Cont. {idx} ({c_item['contraparte']}" + (
+
+f"/{c_item['punto']}" if c_item["punto"] else ""
+
+) + ")"
+
+m_d = float(c_item["valores"].get(f_str, 0.0) or 0.0)
+
+u_d = float(c_item["montos"].get(f_str, 0.0) or 0.0)
+
+p_d = (u_d / m_d) if abs(m_d) > 1e-9 else 0.0
+
+fila[f"{base} [MWh]"] = m_d
+
+fila[f"{base} [US$/MWh]"] = p_d
+
+fila[f"{base} [Total US$]"] = u_d
+
+
+
+for idx, v_item in enumerate(ventas_cont, start=1):
+
+base = f"Vent. Cont. {idx} ({v_item['contraparte']}" + (
+
+f"/{v_item['punto']}" if v_item["punto"] else ""
+
+) + ")"
+
+m_d = float(v_item["valores"].get(f_str, 0.0) or 0.0)
+
+u_d = float(v_item["montos"].get(f_str, 0.0) or 0.0)
+
+p_d = (u_d / m_d) if abs(m_d) > 1e-9 else 0.0
+
+fila[f"{base} [MWh]"] = m_d
+
+fila[f"{base} [US$/MWh]"] = p_d
+
+fila[f"{base} [Total US$]"] = u_d
+
+
+
+oc_m = op_compra_mwh[f_str]
+
+oc_tot = op_compra_monto[f_str]
+
+oc_u = (oc_tot / oc_m) if oc_m > 1e-9 else 0.0
+
+
+
+ov_m = op_venta_mwh[f_str]
+
+ov_tot = op_venta_monto[f_str]
+
+ov_u = (ov_tot / ov_m) if ov_m > 1e-9 else 0.0
+
+
+
+fila["Compra Op. (MWh)"] = oc_m
+
+fila["Compra Op. (US$/MWh)"] = oc_u
+
+fila["Compra Op. (Total US$)"] = oc_tot
+
+fila["Venta Op. (MWh)"] = ov_m
+
+fila["Venta Op. (US$/MWh)"] = ov_u
+
+fila["Venta Op. (Total US$)"] = ov_tot
+
+filas_df.append(fila)
+
+
+
+df_resumen = pd.DataFrame(filas_df)
+
+
+
+return {
+
+"anio": anio,
+
+"mes": mes,
+
+"mes_nombre": MESES_LARGO_ES[mes],
+
+"fechas_iso": fechas_iso,
+
+"fechas_cortas": [_formatear_fecha_corta_es(f) for f in fechas_iso],
+
+"codigo_agente": ag_cod,
+
+"nombre_agente": nombre_agente,
+
+"compras_cont": compras_cont,
+
+"ventas_cont": ventas_cont,
+
+"op_compra_mwh": op_compra_mwh,
+
+"op_compra_monto": op_compra_monto,
+
+"op_venta_mwh": op_venta_mwh,
+
+"op_venta_monto": op_venta_monto,
+
+"df_resumen": df_resumen,
+
+}
+
+
+
+
+
+def _buscar_indice_contrato_nodo(compras_cont, cod_nodo, aliases=()):
+
+pistas = [cod_nodo.upper()] + [a.upper() for a in aliases if a]
+
+for i, c_item in enumerate(compras_cont):
+
+pto = str(c_item.get("punto", "")).upper()
+
+nd = str(c_item.get("nodo_oferta", "")).upper()
+
+if any(p in pto or p in nd for p in pistas):
+
+return i
+
+return None
+
+
+
+
+
+def generar_pdf_mensual_agente_cnd(
+
+conn,
+
+anio,
+
+mes,
+
+codigo_agente,
+
+ruta_logo="logo_cnd.png",
+
+elaborado_por="",
+
+ruta_salida=None,
+
+mw_base_3183_012=30.0,
+
+horas_disp_3183_012=None,
+
+punto_medida_3183_012="3_3183_012",
+
+mw_base_3310_006=20.0,
+
+horas_disp_3310_006=None,
+
+punto_medida_3310_006="3_3310_006",
+
+):
+
+"""
+
+Genera el PDF institucional mensual condensado por día (01 al cierre del mes)
+
+para el agente seleccionado, con fila única de Cargo por Potencia y unidades
+
+explícitas (30 MW, 8,780 US$/MW, US$ 263,400.00 / 20 MW, 8,780 US$/MW, US$ 175,600.00).
+
+"""
+
+datos = construir_datos_mensuales_agente(conn, anio, mes, codigo_agente)
+
+anio = datos["anio"]
+
+mes = datos["mes"]
+
+ag_cod = datos["codigo_agente"]
+
+nombre_ag = datos["nombre_agente"]
+
+
+
+if not ruta_salida:
+
+ruta_salida = f"Informe_Mensual_{ag_cod}_{anio:04d}{mes:02d}.pdf"
+
+
+
+pagesize = landscape(letter)
+
+doc = SimpleDocTemplate(
+
+ruta_salida,
+
+pagesize=pagesize,
+
+leftMargin=5 * mm,
+
+rightMargin=5 * mm,
+
+topMargin=5 * mm,
+
+bottomMargin=5 * mm,
+
+)
+
+ancho_util = doc.width
+
+
+
+st_titulo = ParagraphStyle(
+
+"TituloMensualAgCND",
+
+fontName="Helvetica-Bold",
+
+fontSize=10.0,
+
+leading=12.0,
+
+alignment=TA_CENTER,
+
+)
+
+st_subtitulo = ParagraphStyle(
+
+"SubtituloMensualAgCND",
+
+fontName="Helvetica-Bold",
+
+fontSize=8.5,
+
+leading=10.5,
+
+alignment=TA_CENTER,
+
+)
+
+st_fecha = ParagraphStyle(
+
+"FechaMensualAgCND",
+
+fontName="Helvetica-Bold",
+
+fontSize=8.2,
+
+leading=10.0,
+
+alignment=TA_CENTER,
+
+)
+
+st_hdr = ParagraphStyle(
+
+"HdrMensualAgCND",
+
+fontName="Helvetica-Bold",
+
+fontSize=5.5,
+
+leading=6.5,
+
+alignment=TA_CENTER,
+
+)
+
+st_hdr_small = ParagraphStyle(
+
+"HdrMensualAgSmallCND",
+
+fontName="Helvetica-Bold",
+
+fontSize=4.9,
+
+leading=5.8,
+
+alignment=TA_CENTER,
+
+)
+
+st_pot_lbl = ParagraphStyle(
+
+"PotLblMensualAgCND",
+
+fontName="Helvetica-Bold",
+
+fontSize=4.6,
+
+leading=5.4,
+
+alignment=TA_LEFT,
+
+)
+
+st_firma = ParagraphStyle(
+
+"FirmaMensualAgCND",
+
+fontName="Helvetica",
+
+fontSize=7.5,
+
+leading=9.2,
+
+alignment=TA_CENTER,
+
+)
+
+
+
+elementos = []
+
+
+
+logo_obj = _crear_logo_cnd_ajustado(ruta_logo, alto_objetivo=11.5 * mm, max_ancho=58 * mm)
+
+col_logo_w = 62 * mm
+
+col_tit_w = ancho_util - col_logo_w
+
+
+
+bloque_titulos = [
+
+Paragraph("INFORME MENSUAL DE TRANSACCIONES REGIONALES POR AGENTE", st_titulo),
+
+Paragraph(f"AGENTE: {ag_cod} - {nombre_ag}", st_subtitulo),
+
+Paragraph(f"Período: {datos['mes_nombre']} de {anio:04d}", st_fecha),
+
+]
+
+tbl_encabezado = Table(
+
+[[logo_obj, bloque_titulos]],
+
+colWidths=[col_logo_w, col_tit_w],
+
+)
+
+tbl_encabezado.setStyle(
+
+TableStyle([
+
+("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+
+("ALIGN", (0, 0), (0, 0), "LEFT"),
+
+("ALIGN", (1, 0), (1, 0), "CENTER"),
+
+("LEFTPADDING", (0, 0), (-1, -1), 0),
+
+("RIGHTPADDING", (0, 0), (-1, -1), 0),
+
+("TOPPADDING", (0, 0), (-1, -1), 0),
+
+("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+
+])
+
+)
+
+elementos.append(tbl_encabezado)
+
+elementos.append(Spacer(1, 2 * mm))
+
+
+
+compras_cont = datos["compras_cont"]
+
+ventas_cont = datos["ventas_cont"]
+
+n_comp = len(compras_cont)
+
+n_vent = len(ventas_cont)
+
+
+
+fila0 = [Paragraph("FECHA", st_hdr)]
+
+fila1 = [""]
+
+fila2 = [""]
+
+fila3 = [""]
+
+spans = [("SPAN", (0, 0), (0, 3))]
+
+pesos = [1.30]
+
+col_idx = 1
+
+
+
+if n_comp > 0:
+
+w_comp = n_comp * 3
+
+fila0.extend([Paragraph("COMPRAS CONTRATOS", st_hdr)] + [""] * (w_comp - 1))
+
+fila1.extend([""] * w_comp)
+
+spans.append(("SPAN", (col_idx, 0), (col_idx + w_comp - 1, 0)))
+
+spans.append(("SPAN", (col_idx, 1), (col_idx + w_comp - 1, 1)))
+
+for c_item in compras_cont:
+
+etq_c = c_item["contraparte"] + (f"\n{c_item['punto']}" if c_item["punto"] else "")
+
+fila2.extend([Paragraph(etq_c, st_hdr_small), "", ""])
+
+fila3.extend([
+
+Paragraph("MWh", st_hdr_small),
+
+Paragraph("US$/MWh", st_hdr_small),
+
+Paragraph("Total US$", st_hdr_small),
+
+])
+
+spans.append(("SPAN", (col_idx, 2), (col_idx + 2, 2)))
+
+pesos.extend([0.95, 0.90, 1.05])
+
+col_idx += 3
+
+
+
+if n_vent > 0:
+
+w_vent = n_vent * 3
+
+fila0.extend([Paragraph("VENTAS CONTRATOS", st_hdr)] + [""] * (w_vent - 1))
+
+fila1.extend([""] * w_vent)
+
+spans.append(("SPAN", (col_idx, 0), (col_idx + w_vent - 1, 0)))
+
+spans.append(("SPAN", (col_idx, 1), (col_idx + w_vent - 1, 1)))
+
+for v_item in ventas_cont:
+
+etq_v = v_item["contraparte"] + (f"\n{v_item['punto']}" if v_item["punto"] else "")
+
+fila2.extend([Paragraph(etq_v, st_hdr_small), "", ""])
+
+fila3.extend([
+
+Paragraph("MWh", st_hdr_small),
+
+Paragraph("US$/MWh", st_hdr_small),
+
+Paragraph("Total US$", st_hdr_small),
+
+])
+
+spans.append(("SPAN", (col_idx, 2), (col_idx + 2, 2)))
+
+pesos.extend([0.95, 0.90, 1.05])
+
+col_idx += 3
+
+
+
+fila0.extend([Paragraph("TRANSACCIONES DE OPORTUNIDAD", st_hdr)] + [""] * 5)
+
+fila1.extend([
+
+Paragraph("COMPRAS OPORTUNIDAD", st_hdr_small),
+
+"",
+
+"",
+
+Paragraph("VENTAS OPORTUNIDAD", st_hdr_small),
+
+"",
+
+"",
+
+])
+
+fila2.extend([
+
+Paragraph("MWh", st_hdr_small),
+
+Paragraph("US$/MWh", st_hdr_small),
+
+Paragraph("Total US$", st_hdr_small),
+
+Paragraph("MWh", st_hdr_small),
+
+Paragraph("US$/MWh", st_hdr_small),
+
+Paragraph("Total US$", st_hdr_small),
+
+])
+
+fila3.extend([""] * 6)
+
+
+
+spans.append(("SPAN", (col_idx, 0), (col_idx + 5, 0)))
+
+spans.append(("SPAN", (col_idx, 1), (col_idx + 2, 1)))
+
+spans.append(("SPAN", (col_idx + 3, 1), (col_idx + 5, 1)))
+
+for k in range(6):
+
+spans.append(("SPAN", (col_idx + k, 2), (col_idx + k, 3)))
+
+
+
+pesos.extend([0.95, 0.85, 1.05, 0.95, 0.85, 1.05])
+
+
+
+data_tabla = [fila0, fila1, fila2, fila3]
+
+
+
+tot_comp_mwh = [0.0] * n_comp
+
+tot_comp_usd = [0.0] * n_comp
+
+tot_vent_mwh = [0.0] * n_vent
+
+tot_vent_usd = [0.0] * n_vent
+
+tot_oc_mwh = 0.0
+
+tot_oc_monto = 0.0
+
+tot_ov_mwh = 0.0
+
+tot_ov_monto = 0.0
+
+
+
+for f_iso, f_cort in zip(datos["fechas_iso"], datos["fechas_cortas"]):
+
+fila_d = [f_cort]
+
+
+
+for idx_c, c_item in enumerate(compras_cont):
+
+m_d = float(c_item["valores"].get(f_iso, 0.0) or 0.0)
+
+u_d = float(c_item["montos"].get(f_iso, 0.0) or 0.0)
+
+p_d = (u_d / m_d) if abs(m_d) > 1e-9 else 0.0
+
+tot_comp_mwh[idx_c] += m_d
+
+tot_comp_usd[idx_c] += u_d
+
+fila_d.extend([f"{m_d:,.3f}", f"{p_d:,.2f}", f"{u_d:,.2f}"])
+
+
+
+for idx_v, v_item in enumerate(ventas_cont):
+
+m_d = float(v_item["valores"].get(f_iso, 0.0) or 0.0)
+
+u_d = float(v_item["montos"].get(f_iso, 0.0) or 0.0)
+
+p_d = (u_d / m_d) if abs(m_d) > 1e-9 else 0.0
+
+tot_vent_mwh[idx_v] += m_d
+
+tot_vent_usd[idx_v] += u_d
+
+fila_d.extend([f"{m_d:,.3f}", f"{p_d:,.2f}", f"{u_d:,.2f}"])
+
+
+
+oc_m = float(datos["op_compra_mwh"][f_iso] or 0.0)
+
+oc_tot = float(datos["op_compra_monto"][f_iso] or 0.0)
+
+oc_u = (oc_tot / oc_m) if oc_m > 1e-9 else 0.0
+
+
+
+ov_m = float(datos["op_venta_mwh"][f_iso] or 0.0)
+
+ov_tot = float(datos["op_venta_monto"][f_iso] or 0.0)
+
+ov_u = (ov_tot / ov_m) if ov_m > 1e-9 else 0.0
+
+
+
+tot_oc_mwh += oc_m
+
+tot_oc_monto += oc_tot
+
+tot_ov_mwh += ov_m
+
+tot_ov_monto += ov_tot
+
+
+
+fila_d.extend([
+
+f"{oc_m:,.3f}",
+
+f"{oc_u:,.2f}",
+
+f"{oc_tot:,.2f}",
+
+f"{ov_m:,.3f}",
+
+f"{ov_u:,.2f}",
+
+f"{ov_tot:,.2f}",
+
+])
+
+data_tabla.append(fila_d)
+
+
+
+prom_oc = (tot_oc_monto / tot_oc_mwh) if tot_oc_mwh > 1e-9 else 0.0
+
+prom_ov = (tot_ov_monto / tot_ov_mwh) if tot_ov_mwh > 1e-9 else 0.0
+
+
+
+fila_tot = ["TOTAL"]
+
+for idx_c in range(n_comp):
+
+mc = tot_comp_mwh[idx_c]
+
+uc = tot_comp_usd[idx_c]
+
+pc = (uc / mc) if abs(mc) > 1e-9 else 0.0
+
+fila_tot.extend([f"{mc:,.3f}", f"{pc:,.2f}", f"{uc:,.2f}"])
+
+
+
+for idx_v in range(n_vent):
+
+mv = tot_vent_mwh[idx_v]
+
+uv = tot_vent_usd[idx_v]
+
+pv = (uv / mv) if abs(mv) > 1e-9 else 0.0
+
+fila_tot.extend([f"{mv:,.3f}", f"{pv:,.2f}", f"{uv:,.2f}"])
+
+
+
+fila_tot.extend([
+
+f"{tot_oc_mwh:,.3f}",
+
+f"{prom_oc:,.2f}",
+
+f"{tot_oc_monto:,.2f}",
+
+f"{tot_ov_mwh:,.3f}",
+
+f"{prom_ov:,.2f}",
+
+f"{tot_ov_monto:,.2f}",
+
+])
+
+data_tabla.append(fila_tot)
+
+
+
+# Fila única de Cargo por Potencia con unidades explícitas
+
+fila_pot = [Paragraph("Cargo por Potencia", st_pot_lbl)] + [""] * (len(fila_tot) - 1)
+
+
+
+pto_1 = _limpiar_str(punto_medida_3183_012).upper() or "3_3183_012"
+
+pto_2 = _limpiar_str(punto_medida_3310_006).upper() or "3_3310_006"
+
+
+
+nodos_potencia = [
+
+(mw_base_3183_012, horas_disp_3183_012, pto_1, ("COPAN", "3_3183_012")),
+
+(mw_base_3310_006, horas_disp_3310_006, pto_2, ("PRADOS", "3_3310_006")),
+
+]
+
+
+
+indices_usados = set()
+
+for idx_n, (mw_b, h_d, cod_nodo, aliases) in enumerate(nodos_potencia):
+
+mw_pagar, valor_unit, total_pot_usd = _calcular_potencia_nodo(
+
+anio=anio,
+
+mes=mes,
+
+mw_base=mw_b,
+
+horas_disponibles=h_d,
+
+)
+
+
+
+idx_match = _buscar_indice_contrato_nodo(compras_cont, cod_nodo, aliases=aliases)
+
+if idx_match is None or idx_match in indices_usados:
+
+disponibles = [i for i in range(n_comp) if i not in indices_usados]
+
+idx_match = disponibles[0] if disponibles else None
+
+
+
+mw_txt = _fmt_mw_con_unidad(mw_pagar)
+
+pu_txt = _fmt_tarifa_con_unidad(valor_unit)
+
+tot_txt = _fmt_usd_con_unidad(total_pot_usd)
+
+
+
+if idx_match is not None:
+
+indices_usados.add(idx_match)
+
+base_col = 1 + (idx_match * 3)
+
+fila_pot[base_col] = mw_txt
+
+fila_pot[base_col + 1] = pu_txt
+
+fila_pot[base_col + 2] = tot_txt
+
+else:
+
+base_col = 1 + (idx_n * 3)
+
+if base_col + 2 < len(fila_pot):
+
+fila_pot[base_col] = mw_txt
+
+fila_pot[base_col + 1] = pu_txt
+
+fila_pot[base_col + 2] = tot_txt
+
+
+
+data_tabla.append(fila_pot)
+
+
+
+suma_pesos = sum(pesos) or 1.0
+
+col_widths = [ancho_util * (p / suma_pesos) for p in pesos]
+
+font_cuerpo = 5.2 if (n_comp + n_vent) <= 4 else 4.5
+
+
+
+tabla = Table(data_tabla, colWidths=col_widths, repeatRows=4)
+
+
+
+estilo = [
+
+("GRID", (0, 0), (-1, -1), 0.45, colors.black),
+
+("BOX", (0, 0), (-1, -1), 0.9, colors.black),
+
+("BOX", (0, 0), (-1, 3), 0.9, colors.black),
+
+("FONTNAME", (0, 0), (-1, 3), "Helvetica-Bold"),
+
+("FONTNAME", (0, 4), (-1, -3), "Helvetica"),
+
+("FONTNAME", (0, -2), (-1, -1), "Helvetica-Bold"),
+
+("FONTSIZE", (0, 4), (-1, -1), font_cuerpo),
+
+("ALIGN", (0, 0), (-1, 3), "CENTER"),
+
+("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+
+("ALIGN", (0, 4), (0, -2), "CENTER"),
+
+("ALIGN", (0, -1), (0, -1), "LEFT"),
+
+("ALIGN", (1, 4), (-1, -1), "RIGHT"),
+
+("BACKGROUND", (0, 0), (-1, 3), colors.HexColor("#F8FAFC")),
+
+("BACKGROUND", (0, -2), (-1, -2), colors.HexColor("#EEF2F6")),
+
+("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#E2E8F0")),
+
+("TOPPADDING", (0, 0), (-1, 3), 0.9),
+
+("BOTTOMPADDING", (0, 0), (-1, 3), 0.9),
+
+("TOPPADDING", (0, 4), (-1, -1), 0.7),
+
+("BOTTOMPADDING", (0, 4), (-1, -1), 0.7),
+
+("LEFTPADDING", (0, 0), (-1, -1), 1.0),
+
+("RIGHTPADDING", (0, 0), (-1, -1), 1.0),
+
+]
+
+estilo.extend(spans)
+
+tabla.setStyle(TableStyle(estilo))
+
+
+
+elementos.append(tabla)
+
+elementos.append(Spacer(1, 3 * mm))
+
+
+
+nombre_firma = _limpiar_str(elaborado_por) or "____________________________________"
+
+lineas_firma = [
+
+[Paragraph("________________________________________", st_firma)],
+
+[Paragraph(f"<b>Elaborado por:</b> {nombre_firma}", st_firma)],
+
+[Paragraph("Departamento Liquidación de Transacciones de Mercado", st_firma)],
+
+]
+
+tbl_firma = Table(lineas_firma, colWidths=[110 * mm])
+
+tbl_firma.hAlign = "CENTER"
+
+tbl_firma.setStyle(
+
+TableStyle([
+
+("ALIGN", (0, 0), (-1, -1), "CENTER"),
+
+("TOPPADDING", (0, 0), (-1, -1), 0.5),
+
+("BOTTOMPADDING", (0, 0), (-1, -1), 0.5),
+
+])
+
+)
+
+elementos.append(tbl_firma)
+
+
+
+doc.build(elementos)
+
+return ruta_salida
