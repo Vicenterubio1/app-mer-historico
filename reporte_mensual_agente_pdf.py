@@ -9,7 +9,7 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter, landscape
 from reportlab.lib.units import mm
 from reportlab.lib.styles import ParagraphStyle
-from reportlab.lib.enums import TA_CENTER
+from reportlab.lib.enums import TA_CENTER, TA_LEFT
 from reportlab.platypus import (
     SimpleDocTemplate,
     Table,
@@ -550,15 +550,15 @@ def generar_pdf_mensual_agente_cnd(
     ruta_logo="logo_cnd.png",
     elaborado_por="",
     ruta_salida=None,
-    mw_base_3183_012=25.0,
+    mw_base_3183_012=30.0,
     horas_disp_3183_012=None,
-    mw_base_3310_006=25.0,
+    mw_base_3310_006=20.0,
     horas_disp_3310_006=None,
 ):
     """
     Genera el PDF institucional mensual condensado por día (01 al cierre del mes)
-    para el agente seleccionado, incluyendo potencia separada para 6GPANAM 3_3183_012
-    y 6GPANAM 3_3310_006 después de TOTAL.
+    para el agente seleccionado, incluyendo potencia separada para 6GPANAM 3_3183_012 (30 MW)
+    y 6GPANAM 3_3310_006 (20 MW) después de TOTAL.
     """
     datos = construir_datos_mensuales_agente(conn, anio, mes, codigo_agente)
     anio = datos["anio"]
@@ -615,6 +615,13 @@ def generar_pdf_mensual_agente_cnd(
         leading=5.8,
         alignment=TA_CENTER,
     )
+    st_pot_lbl = ParagraphStyle(
+        "PotLblMensualAgCND",
+        fontName="Helvetica-Bold",
+        fontSize=4.3,
+        leading=5.0,
+        alignment=TA_LEFT,
+    )
     st_firma = ParagraphStyle(
         "FirmaMensualAgCND",
         fontName="Helvetica",
@@ -662,7 +669,7 @@ def generar_pdf_mensual_agente_cnd(
     fila2 = [""]
     fila3 = [""]
     spans = [("SPAN", (0, 0), (0, 3))]
-    pesos = [0.95]
+    pesos = [1.25]
     col_idx = 1
 
     if n_comp > 0:
@@ -807,10 +814,10 @@ def generar_pdf_mensual_agente_cnd(
     ])
     data_tabla.append(fila_tot)
 
-    # Filas separadas de Cargo por Potencia para 6GPANAM 3_3183_012 y 6GPANAM 3_3310_006
+    # Filas separadas de Cargo por Potencia para 6GPANAM 3_3183_012 (30 MW) y 6GPANAM 3_3310_006 (20 MW)
     nodos_potencia = [
-        ("Cargo por Potencia 6GPANAM 3_3183_012", mw_base_3183_012, horas_disp_3183_012, "3_3183_012", ("COPAN",)),
-        ("Cargo por Potencia 6GPANAM 3_3310_006", mw_base_3310_006, horas_disp_3310_006, "3_3310_006", ("PRADOS",)),
+        ("Cargo por Potencia<br/>6GPANAM 3_3183_012", mw_base_3183_012, horas_disp_3183_012, "3_3183_012", ("COPAN",)),
+        ("Cargo por Potencia<br/>6GPANAM 3_3310_006", mw_base_3310_006, horas_disp_3310_006, "3_3310_006", ("PRADOS",)),
     ]
 
     indices_usados = set()
@@ -821,7 +828,7 @@ def generar_pdf_mensual_agente_cnd(
             mw_base=mw_b,
             horas_disponibles=h_d,
         )
-        fila_pot = [etiqueta_pot] + [""] * (len(fila_tot) - 1)
+        fila_pot = [Paragraph(etiqueta_pot, st_pot_lbl)] + [""] * (len(fila_tot) - 1)
 
         idx_match = _buscar_indice_contrato_nodo(compras_cont, cod_nodo, aliases=aliases)
         if idx_match is None and n_comp > 0:
@@ -857,7 +864,8 @@ def generar_pdf_mensual_agente_cnd(
         ("FONTSIZE", (0, 4), (-1, -1), font_cuerpo),
         ("ALIGN", (0, 0), (-1, 3), "CENTER"),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("ALIGN", (0, 4), (0, -1), "CENTER"),
+        ("ALIGN", (0, 4), (0, -3), "CENTER"),
+        ("ALIGN", (0, -2), (0, -1), "LEFT"),
         ("ALIGN", (1, 4), (-1, -1), "RIGHT"),
         ("BACKGROUND", (0, 0), (-1, 3), colors.HexColor("#F8FAFC")),
         ("BACKGROUND", (0, -3), (-1, -3), colors.HexColor("#EEF2F6")),
