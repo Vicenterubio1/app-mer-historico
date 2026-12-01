@@ -315,8 +315,8 @@ def _formatear_fecha_corta_es(fecha_iso):
 def _calcular_potencia_nodo(conn, anio, mes, codigo_nodo, mw_base=0.0, horas_disponibles=None):
     """
     Calcula automáticamente el cargo por potencia del mes desde BD integrando
-    ofertas, TCP y REDUCCION-CONTRATOS. Si se especifica `horas_disponibles`,
-    respeta ese valor manual.
+    REDUCCION-CONTRATOS, TCP y ofertas sobre la potencia base (`mw_base`).
+    Si se especifica `horas_disponibles`, respeta ese valor manual.
     """
     anio_i = int(anio)
     mes_i = int(mes)
@@ -374,9 +374,9 @@ def _fmt_usd_con_unidad(val):
 def construir_datos_mensuales_agente(conn, anio, mes, codigo_agente):
     """
     Construye la estructura condensada por día (01 al último día del mes) de un agente:
-    - Contratos agrupados por (tipo_transaccion ['r'|'i'], agente_contraparte, punto_medida),
-      incluyendo MWh, US$/MWh y Total US$ por día
-    - Compras y Ventas de Oportunidad (MWh, US$/MWh, Total US$), incluyendo flexibilidad de ENEE
+      - Contratos agrupados por (tipo_transaccion ['r'|'i'], agente_contraparte, punto_medida),
+        incluyendo MWh, US$/MWh y Total US$ por día.
+      - Compras y Ventas de Oportunidad (MWh, US$/MWh, Total US$), incluyendo flexibilidad de ENEE.
     """
     _asegurar_columnas_mensual(conn)
 
@@ -622,7 +622,7 @@ def generar_pdf_mensual_agente_cnd(
     """
     Genera el PDF institucional mensual condensado por día (01 al cierre del mes)
     para el agente seleccionado, con fila única de Cargo por Potencia y unidades
-    explícitas calculadas automáticamente desde BD.
+    explícitas calculadas desde BD.
     """
     datos = construir_datos_mensuales_agente(conn, anio, mes, codigo_agente)
     anio = datos["anio"]
