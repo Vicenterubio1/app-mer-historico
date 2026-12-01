@@ -3,6 +3,7 @@ import pandas as pd
 import os
 import io
 import hmac
+import inspect
 import tempfile
 import contextlib
 import calendar
@@ -131,6 +132,106 @@ def limpiar_descarga(clave_bytes, clave_nombre):
     st.session_state.pop(clave_nombre, None)
 
 
+def _llamar_pdf_mensual_agente_seguro(
+    conn,
+    anio,
+    mes,
+    codigo_agente,
+    ruta_logo,
+    elaborado_por,
+    mw_base_1,
+    horas_disp_1,
+    pto_1,
+    mw_base_2,
+    horas_disp_2,
+    pto_2,
+):
+    """Llama a generar_pdf_mensual_agente_cnd adaptándose automáticamente a su firma."""
+    sig = inspect.signature(generar_pdf_mensual_agente_cnd)
+    params = sig.parameters
+    kwargs = {}
+
+    if "conn" in params:
+        kwargs["conn"] = conn
+    if "anio" in params:
+        kwargs["anio"] = anio
+    if "mes" in params:
+        kwargs["mes"] = mes
+    if "codigo_agente" in params:
+        kwargs["codigo_agente"] = codigo_agente
+    if "ruta_logo" in params:
+        kwargs["ruta_logo"] = ruta_logo
+    if "elaborado_por" in params:
+        kwargs["elaborado_por"] = elaborado_por
+
+    for name in params:
+        low = name.lower()
+        if "mw_base" in low and ("3183" in low or low.endswith("_1")):
+            kwargs[name] = float(mw_base_1)
+        elif "mw_base" in low and ("3310" in low or low.endswith("_2")):
+            kwargs[name] = float(mw_base_2)
+        elif "horas" in low and ("3183" in low or low.endswith("_1")):
+            kwargs[name] = float(horas_disp_1)
+        elif "horas" in low and ("3310" in low or "3183_006" in low or low.endswith("_2")):
+            kwargs[name] = float(horas_disp_2)
+        elif "punto" in low and ("3183" in low or low.endswith("_1")):
+            kwargs[name] = pto_1
+        elif "punto" in low and ("3310" in low or low.endswith("_2")):
+            kwargs[name] = pto_2
+
+    return generar_pdf_mensual_agente_cnd(**kwargs)
+
+
+def _llamar_pdf_mensual_todos_seguro(
+    conn,
+    anio,
+    mes,
+    agentes,
+    ruta_logo,
+    elaborado_por,
+    mw_base_1,
+    horas_disp_1,
+    pto_1,
+    mw_base_2,
+    horas_disp_2,
+    pto_2,
+):
+    """Llama a generar_pdf_mensual_todos_agentes_cnd adaptándose automáticamente a su firma."""
+    sig = inspect.signature(generar_pdf_mensual_todos_agentes_cnd)
+    params = sig.parameters
+    kwargs = {}
+
+    if "conn" in params:
+        kwargs["conn"] = conn
+    if "anio" in params:
+        kwargs["anio"] = anio
+    if "mes" in params:
+        kwargs["mes"] = mes
+    if "agentes" in params:
+        kwargs["agentes"] = agentes
+    if "ruta_logo" in params:
+        kwargs["ruta_logo"] = ruta_logo
+    if "elaborado_por" in params:
+        kwargs["elaborado_por"] = elaborado_por
+
+    for name in params:
+        low = name.lower()
+        if "mw_base" in low and ("3183" in low or low.endswith("_1")):
+            kwargs[name] = float(mw_base_1)
+        elif "mw_base" in low and ("3310" in low or low.endswith("_2")):
+            kwargs[name] = float(mw_base_2)
+        elif "horas" in low and ("3183" in low or low.endswith("_1")):
+            kwargs[name] = float(horas_disp_1)
+        elif "horas" in low and ("3310" in low or "3183_006" in low or low.endswith("_2")):
+            kwargs[name] = float(horas_disp_2)
+        elif "punto" in low and ("3183" in low or low.endswith("_1")):
+            kwargs[name] = pto_1
+        elif "punto" in low and ("3310" in low or low.endswith("_2")):
+            kwargs[name] = pto_2
+
+    return generar_pdf_mensual_todos_agentes_cnd(**kwargs)
+
+
 def _formato_preview_3dec_mwh(df_prev, col_etiqueta):
     """Formatea toda energía/potencia (MWh) a 3 decimales y precios/montos (US$/MWh, Total US$) a 2 decimales."""
     return {
@@ -164,11 +265,7 @@ def _construir_filas_cargo_potencia_6gpanam(
     horas_totales_mes,
     prefijo_agente=None,
 ):
-    """
-    Construye las dos filas de 'Cargo por Potencia' (una por punto de medida) con unidades:
-    - Fila 1: 30 MW | 8,780 US$/MW | US$ 263,400.00
-    - Fila 2: 20 MW | 8,780 US$/MW | US$ 175,600.00
-    """
+    """Construye las dos filas de 'Cargo por Potencia' (una por punto de medida)."""
     horas_tot = max(float(horas_totales_mes or 1.0), 1.0)
     valor_unitario = TARIFA_POTENCIA_6GPANAM_USD_MW_MES
 
@@ -347,7 +444,6 @@ def obtener_secreto(nombre_clave):
 
 
 def obtener_usuarios_configurados():
-    """Lee el diccionario [usuarios] desde st.secrets."""
     try:
         if "usuarios" in st.secrets:
             return dict(st.secrets["usuarios"])
@@ -446,7 +542,6 @@ es_agente = usuario_actual["rol"] == "agente"
 # FUNCIONES DE CATÁLOGO MAESTRO E INICIALIZACIÓN
 # ==========================================
 def inicializar_y_sincronizar_catalogo(conn):
-    """Puebla tablas de catálogo con códigos nuevos detectados en la BD y el directorio oficial MER."""
     asegurar_esquema(conn)
     asegurar_tabla_ofertas(conn)
     asegurar_tablas_potencia(conn)
@@ -625,7 +720,6 @@ def inicializar_y_sincronizar_catalogo(conn):
 
 @st.cache_resource
 def preparar_entorno_bd():
-    """Se ejecuta una sola vez al iniciar el servidor, evitando DDL en cada clic."""
     c = obtener_conexion()
     try:
         asegurar_esquema(c)
@@ -988,7 +1082,6 @@ def cargar_auditoria_cache():
 
 
 def renderizar_modulo_declaraciones_contratos(mapa_agentes_dict):
-    """Renderiza el módulo de recepción de declaraciones de contratos (vista acotada para agente y completa para admin)."""
     if es_admin:
         st.subheader("🚦 Declaración de Contratos Regionales (Agentes → EOR)")
         st.caption(
@@ -1259,7 +1352,6 @@ def renderizar_modulo_declaraciones_contratos(mapa_agentes_dict):
                 )
 
 
-# Inicializar entorno una única vez por proceso
 usa_pg = preparar_entorno_bd()
 
 if "uploader_zip_key" not in st.session_state:
@@ -1295,16 +1387,10 @@ if st.sidebar.button("🚪 Cerrar sesión", use_container_width=True):
 
 mapa_agentes_global = cargar_diccionario_agentes_cache()
 
-# ==========================================
-# MODO RESTRINGIDO EXCLUSIVO PARA AGENTE
-# ==========================================
 if es_agente:
     renderizar_modulo_declaraciones_contratos(mapa_agentes_global)
     st.stop()
 
-# ==========================================
-# BARRA LATERAL Y PESTAÑAS PARA ADMIN / CONSULTA
-# ==========================================
 st.sidebar.divider()
 
 if usa_pg:
@@ -1365,16 +1451,10 @@ else:
     tab_declaraciones = None
     tab_ingesta = None
 
-# ------------------------------------------
-# PESTAÑA: DECLARACIÓN DE CONTRATOS EOR
-# ------------------------------------------
 if tab_declaraciones is not None:
     with tab_declaraciones:
         renderizar_modulo_declaraciones_contratos(mapa_agentes_global)
 
-# ------------------------------------------
-# PESTAÑA 1: REPORTERÍA Y VISUALIZACIÓN
-# ------------------------------------------
 with tab_reportes:
     if not tiene_datos:
         st.warning("No hay registros disponibles para mostrar.")
@@ -1717,7 +1797,8 @@ with tab_reportes:
                     f"Horas Disponibles Mes ({int(horas_tot_m_ag)}h totales):",
                     min_value=0.0,
                     max_value=horas_tot_m_ag,
-                    step=0.5,
+                    step=0.01,
+                    format="%.2f",
                     key=key_h1_m,
                     on_change=limpiar_descarga,
                     args=("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre"),
@@ -1750,7 +1831,8 @@ with tab_reportes:
                     f"Horas Disponibles Mes Cto. 2 ({int(horas_tot_m_ag)}h totales):",
                     min_value=0.0,
                     max_value=horas_tot_m_ag,
-                    step=0.5,
+                    step=0.01,
+                    format="%.2f",
                     key=key_h2_m,
                     on_change=limpiar_descarga,
                     args=("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre"),
@@ -1788,24 +1870,24 @@ with tab_reportes:
                         except Exception:
                             pass
                         asegurar_esquema(c_m_pdf)
-                        ruta_pdf_m = generar_pdf_mensual_agente_cnd(
+                        ruta_pdf_m = _llamar_pdf_mensual_agente_seguro(
                             conn=c_m_pdf,
                             anio=anio_m_ag,
                             mes=mes_m_ag,
                             codigo_agente=ag_mensual_sel,
                             ruta_logo="logo_cnd.png",
                             elaborado_por=usuario_actual.get("nombre", ""),
-                            mw_base_3183_012=mw_base_1_m_ag,
-                            horas_disp_3183_012=horas_disp_1_m_ag,
-                            punto_medida_3183_012=pto_medida_1_m_ag,
-                            mw_base_3310_006=mw_base_2_m_ag,
-                            horas_disp_3183_006=horas_disp_2_m_ag if False else horas_disp_2_m_ag,
-                            punto_medida_3310_006=pto_medida_2_m_ag,
+                            mw_base_1=mw_base_1_m_ag,
+                            horas_disp_1=horas_disp_1_m_ag,
+                            pto_1=pto_medida_1_m_ag,
+                            mw_base_2=mw_base_2_m_ag,
+                            horas_disp_2=horas_disp_2_m_ag,
+                            pto_2=pto_medida_2_m_ag,
                         )
                     finally:
                         c_m_pdf.close()
 
-                    if os.path.exists(ruta_pdf_m):
+                    if ruta_pdf_m and os.path.exists(ruta_pdf_m):
                         with open(ruta_pdf_m, "rb") as f_m:
                             st.session_state["pdf_mensual_ag_bytes"] = f_m.read()
                             st.session_state["pdf_mensual_ag_nombre"] = os.path.basename(ruta_pdf_m)
@@ -1976,7 +2058,8 @@ with tab_reportes:
                     f"Horas Disponibles Mes ({int(horas_tot_t_ag)}h totales):",
                     min_value=0.0,
                     max_value=horas_tot_t_ag,
-                    step=0.5,
+                    step=0.01,
+                    format="%.2f",
                     key=key_h1_t,
                     on_change=limpiar_descarga,
                     args=("pdf_todos_ag_bytes", "pdf_todos_ag_nombre"),
@@ -2009,7 +2092,8 @@ with tab_reportes:
                     f"Horas Disponibles Mes Cto. 2 ({int(horas_tot_t_ag)}h totales):",
                     min_value=0.0,
                     max_value=horas_tot_t_ag,
-                    step=0.5,
+                    step=0.01,
+                    format="%.2f",
                     key=key_h2_t,
                     on_change=limpiar_descarga,
                     args=("pdf_todos_ag_bytes", "pdf_todos_ag_nombre"),
@@ -2048,24 +2132,24 @@ with tab_reportes:
                         except Exception:
                             pass
                         asegurar_esquema(c_ta_pdf)
-                        ruta_pdf_ta = generar_pdf_mensual_todos_agentes_cnd(
+                        ruta_pdf_ta = _llamar_pdf_mensual_todos_seguro(
                             conn=c_ta_pdf,
                             anio=anio_t_ag,
                             mes=mes_t_ag,
                             agentes=ags_a_generar,
                             ruta_logo="logo_cnd.png",
                             elaborado_por=usuario_actual.get("nombre", ""),
-                            mw_base_3183_012=mw_base_1_t_ag,
-                            horas_disp_3183_012=horas_disp_1_t_ag,
-                            punto_medida_3183_012=pto_medida_1_t_ag,
-                            mw_base_3310_006=mw_base_2_t_ag,
-                            horas_disp_3310_006=horas_disp_2_t_ag,
-                            punto_medida_3310_006=pto_medida_2_t_ag,
+                            mw_base_1=mw_base_1_t_ag,
+                            horas_disp_1=horas_disp_1_t_ag,
+                            pto_1=pto_medida_1_t_ag,
+                            mw_base_2=mw_base_2_t_ag,
+                            horas_disp_2=horas_disp_2_t_ag,
+                            pto_2=pto_medida_2_t_ag,
                         )
                     finally:
                         c_ta_pdf.close()
 
-                    if os.path.exists(ruta_pdf_ta):
+                    if ruta_pdf_ta and os.path.exists(ruta_pdf_ta):
                         with open(ruta_pdf_ta, "rb") as f_ta:
                             st.session_state["pdf_todos_ag_bytes"] = f_ta.read()
                             st.session_state["pdf_todos_ag_nombre"] = os.path.basename(ruta_pdf_ta)
