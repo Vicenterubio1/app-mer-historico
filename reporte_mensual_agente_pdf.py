@@ -296,9 +296,13 @@ def _formatear_fecha_corta_es(fecha_iso):
     return f"{dt.day:02d}-{MESES_CORTO_ES[dt.month]}-{str(dt.year)[2:]}"
 
 
-def _calcular_cargo_potencia_6gpanam(anio, mes, mw_base=50.0, horas_disponibles=None):
+def _calcular_potencia_nodo(anio, mes, mw_base=0.0, horas_disponibles=None):
     horas_tot = float(calendar.monthrange(int(anio), int(mes))[1] * 24)
-    horas_disp = horas_tot if horas_disponibles is None else max(0.0, min(float(horas_disponibles), horas_tot))
+    horas_disp = (
+        horas_tot
+        if horas_disponibles is None
+        else max(0.0, min(float(horas_disponibles), horas_tot))
+    )
     factor = horas_disp / horas_tot if horas_tot > 0 else 1.0
     mw_pagar = float(mw_base or 0.0) * factor
     total_usd = mw_pagar * TARIFA_POTENCIA_6GPANAM
@@ -536,12 +540,15 @@ def generar_pdf_mensual_agente_cnd(
     ruta_logo="logo_cnd.png",
     elaborado_por="",
     ruta_salida=None,
-    mw_base_6gpanam=50.0,
-    horas_disponibles_6gpanam=None,
+    mw_base_3183_012=25.0,
+    horas_disp_3183_012=None,
+    mw_base_3310_006=25.0,
+    horas_disp_3310_006=None,
 ):
     """
     Genera el PDF institucional mensual condensado por día (01 al cierre del mes)
-    para el agente seleccionado, incluyendo fila Cargo por Potencia tras TOTAL.
+    para el agente seleccionado, incluyendo potencia separada para 6GPANAM 3_3183_012
+    y 6GPANAM 3_3310_006 después de TOTAL.
     """
     datos = construir_datos_mensuales_agente(conn, anio, mes, codigo_agente)
     anio = datos["anio"]
@@ -790,30 +797,44 @@ def generar_pdf_mensual_agente_cnd(
     ])
     data_tabla.append(fila_tot)
 
-    # Fila Cargo por Potencia (6GPANAM) después de TOTAL
-    mw_pagar, valor_unit, total_pot_usd = _calcular_cargo_potencia_6gpanam(
-        anio=anio,
-        mes=mes,
-        mw_base=mw_base_6gpanam,
-        horas_disponibles=horas_disponibles_6gpanam,
-    )
-    fila_pot = ["Cargo por Potencia"] + [""] * (len(fila_tot) - 1)
+    # Filas separadas de Cargo por Potencia para 6GPANAM 3_3183_012 y 6GPANAM 3_3310_006
+    nodos_potencia = [
+        ("Cargo por Potencia 6GPANAM 3_3183_012", mw_base_3183_012, horas_disp_3183_012, "3_3183_012"),
+        ("Cargo por Potencia 6GPANAM 3_3310_006", mw_base_3310_006, horas_disp_3310_006, "3_3310_006"),
+    ]
 
-    idx_6g_comp = next(
-        (i for i, c_item in enumerate(compras_cont) if "6GPANAM" in str(c_item.get("contraparte", "")).upper()),
-        0 if n_comp > 0 else None,
-    )
-    if idx_6g_comp is not None:
-        base_col = 1 + (idx_6g_comp * 3)
-        fila_pot[base_col] = f"{mw_pagar:,.3f}"
-        fila_pot[base_col + 1] = f"{valor_unit:,.2f}"
-        fila_pot[base_col + 2] = f"{total_pot_usd:,.2f}"
-    else:
-        fila_pot[-6] = f"{mw_pagar:,.3f}"
-        fila_pot[-5] = f"{valor_unit:,.2f}"
-        fila_pot[-4] = f"{total_pot_usd:,.2f}"
+    for idx_n, (etiqueta_pot, mw_b, h_d, cod_nodo) in enumerate(nodos_potencia):
+        mw_pagar, valor_unit, total_pot_usd = _calcular_potencia_nodo(
+            anio=anio,
+            mes=mes,
+            mw_base=mw_b,
+            horas_disponibles=h_d,
+        )
+        fila_pot = [etiqueta_pot] + [""] * (len(fila_tot) - 1)
 
-    data_tabla.append(fila_pot)
+        idx_match = next(
+            (
+                i
+                for i, c_item in enumerate(compras_cont)
+                if cod_nodo in str(c_item.get("punto", "")).upper()
+                or cod_nodo in str(c_item.get("nodo_oferta", "")).upper()
+            ),
+            None,
+        )
+        if idx_match is None and n_comp > 0:
+            idx_match = min(idx_n, n_comp - 1)
+
+        if idx_match is not None:
+            base_col = 1 + (idx_match * 3)
+            fila_pot[base_col] = f"{mw_pagar:,.3f}"
+            fila_pot[base_col + 1] = f"{valor_unit:,.2f}"
+            fila_pot[base_col + 2] = f"{total_pot_usd:,.2f}"
+        else:
+            fila_pot[-6] = f"{mw_pagar:,.3f}"
+            fila_pot[-5] = f"{valor_unit:,.2f}"
+            fila_pot[-4] = f"{total_pot_usd:,.2f}"
+
+        data_tabla.append(fila_pot)
 
     suma_pesos = sum(pesos) or 1.0
     col_widths = [ancho_util * (p / suma_pesos) for p in pesos]
@@ -826,16 +847,16 @@ def generar_pdf_mensual_agente_cnd(
         ("BOX", (0, 0), (-1, -1), 0.9, colors.black),
         ("BOX", (0, 0), (-1, 3), 0.9, colors.black),
         ("FONTNAME", (0, 0), (-1, 3), "Helvetica-Bold"),
-        ("FONTNAME", (0, 4), (-1, -3), "Helvetica"),
-        ("FONTNAME", (0, -2), (-1, -1), "Helvetica-Bold"),
+        ("FONTNAME", (0, 4), (-1, -4), "Helvetica"),
+        ("FONTNAME", (0, -3), (-1, -1), "Helvetica-Bold"),
         ("FONTSIZE", (0, 4), (-1, -1), font_cuerpo),
         ("ALIGN", (0, 0), (-1, 3), "CENTER"),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("ALIGN", (0, 4), (0, -1), "CENTER"),
         ("ALIGN", (1, 4), (-1, -1), "RIGHT"),
         ("BACKGROUND", (0, 0), (-1, 3), colors.HexColor("#F8FAFC")),
-        ("BACKGROUND", (0, -2), (-1, -2), colors.HexColor("#EEF2F6")),
-        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#E2E8F0")),
+        ("BACKGROUND", (0, -3), (-1, -3), colors.HexColor("#EEF2F6")),
+        ("BACKGROUND", (0, -2), (-1, -1), colors.HexColor("#E2E8F0")),
         ("TOPPADDING", (0, 0), (-1, 3), 0.9),
         ("BOTTOMPADDING", (0, 0), (-1, 3), 0.9),
         ("TOPPADDING", (0, 4), (-1, -1), 0.7),
