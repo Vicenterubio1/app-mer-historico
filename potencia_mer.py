@@ -8,8 +8,8 @@ from ofertas_mer import _canonizar_nodo, expandir_alias_nodo, listar_nodos_ofert
 TARIFA_POTENCIA_6GPANAM = 8780.0  # US$/MW-mes
 
 DEFAULT_CONTRATOS_6GPANAM = {
-    "3_3183_012": 30.0,  # Copán
-    "3_3310_006": 20.0,  # Prados
+    "3_3183_012": 30.0,  # Base Copán
+    "3_3310_006": 20.0,  # Base Prados
 }
 
 MAPA_PTO_NODO_OFERTA = {
@@ -85,6 +85,15 @@ def _normalizar_hora(val):
     if h == 24:
         h = 23
     return f"{h:02d}:00:00" if 0 <= h <= 23 else None
+
+
+def _fh_clave(val):
+    s = _limpiar_str(val).replace("T", " ")
+    if len(s) >= 13 and s[10] == " ":
+        h_part = s[11:13]
+        if h_part.isdigit() and 0 <= int(h_part) <= 23:
+            return f"{s[:10]} {int(h_part):02d}:00:00"
+    return s[:19]
 
 
 def parsear_y_guardar_reduccion_contratos(conn, xl_file, fecha_operacion, codigo_osom, pais):
@@ -215,19 +224,20 @@ def parsear_y_guardar_reduccion_contratos(conn, xl_file, fecha_operacion, codigo
 
 def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=None):
     """
-    Calcula las horas efectivas disponibles y el cargo por potencia mensual para un punto de medida
-    de 6GPANAM integrando:
-      1. Disponibilidad declarada en ofertas de contratos (dim_precios_ofertas_horarios).
-      2. Vigencia/despacho en la hoja TCP (fact_contratos_tcp) para 6GPANAM.
-      3. Recortes horarios registrados en la hoja REDUCCION-CONTRATOS (fact_reduccion_contratos).
+    Calcula las horas efectivas y los MW a pagar (a partir de la potencia base `mw_base`,
+    nunca asignando 30 o 20 como valor fijo a pagar) integrando:
+      1. Disponibilidad horaria en ofertas (dim_precios_ofertas_horarios).
+      2. Registros de TCP para 6GPANAM (fact_contratos_tcp).
+      3. Reducciones horarias en REDUCCION-CONTRATOS (fact_reduccion_contratos).
     """
     asegurar_tablas_potencia(conn)
     pto = _limpiar_str(punto_medida).upper()
-    mw_base = float(
-        mw_base_default
-        if mw_base_default is not None
-        else DEFAULT_CONTRATOS_6GPANAM.get(pto, 0.0)
-    )
+
+    if mw_base_default is not None:
+        mw_base_val = pd.to_numeric(mw_base_default, errors="coerce")
+        mw_base = max(0.0, float(mw_base_val)) if pd.notna(mw_base_val) else 0.0
+    else:
+        mw_base = float(DEFAULT_CONTRATOS_6GPANAM.get(pto, 0.0))
 
     anio_int = int(anio)
     mes_int = int(mes)
@@ -277,9 +287,10 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                     mapa_of[f"{f_op} {h_op}"] = max(0.0, float(disp))
 
     # 2. Registros de TCP para 6GPANAM asociados al punto/nodo del contrato
+    like_pto = f"%{pto}%" if pto else "%"
     df_tcp = _safe_df(
         """
-        SELECT SUBSTR(TRIM(CAST(fecha_hora AS TEXT)), 1, 19) AS fh_norm,
+        SELECT fecha_hora,
                SUM(ABS(COALESCE(mw_requerida, 0))) AS mw_req,
                SUM(ABS(COALESCE(mw_declarada, 0))) AS mw_decl,
                SUM(ABS(COALESCE(mw_predespachados, 0))) AS mw_pred
@@ -288,51 +299,55 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
            AND UPPER(TRIM(COALESCE(agente_contraparte, ''))) = '6GPANAM'
            AND (
                UPPER(TRIM(COALESCE(punto_medida, ''))) = ?
+               OR UPPER(TRIM(COALESCE(punto_medida, ''))) LIKE ?
                OR UPPER(TRIM(COALESCE(codigo_nodo, ''))) = ?
                OR UPPER(TRIM(COALESCE(punto_medida_contraparte, ''))) = ?
            )
-         GROUP BY SUBSTR(TRIM(CAST(fecha_hora AS TEXT)), 1, 19)
+         GROUP BY fecha_hora
         """,
-        [f_ini, f_fin, pto, pto, pto],
+        [f_ini, f_fin, pto, like_pto, pto, pto],
     )
     mapa_tcp = {}
     if not df_tcp.empty:
         for _, r in df_tcp.iterrows():
-            fh = _limpiar_str(r.get("fh_norm"))
+            fh = _fh_clave(r.get("fecha_hora"))
             if fh:
+                prev = mapa_tcp.get(fh, {"mw_req": 0.0, "mw_decl": 0.0, "mw_pred": 0.0})
                 mapa_tcp[fh] = {
-                    "mw_req": float(pd.to_numeric(r.get("mw_req"), errors="coerce") or 0.0),
-                    "mw_decl": float(pd.to_numeric(r.get("mw_decl"), errors="coerce") or 0.0),
-                    "mw_pred": float(pd.to_numeric(r.get("mw_pred"), errors="coerce") or 0.0),
+                    "mw_req": prev["mw_req"] + float(pd.to_numeric(r.get("mw_req"), errors="coerce") or 0.0),
+                    "mw_decl": prev["mw_decl"] + float(pd.to_numeric(r.get("mw_decl"), errors="coerce") or 0.0),
+                    "mw_pred": prev["mw_pred"] + float(pd.to_numeric(r.get("mw_pred"), errors="coerce") or 0.0),
                 }
 
     # 3. Reducciones de contrato en REDUCCION-CONTRATOS para el punto/contraparte
     df_red = _safe_df(
         """
-        SELECT SUBSTR(TRIM(CAST(fecha_hora AS TEXT)), 1, 19) AS fh_norm,
+        SELECT fecha_hora,
                SUM(ABS(COALESCE(mw_reducidos, 0))) AS mw_red
           FROM fact_reduccion_contratos
          WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) BETWEEN ? AND ?
            AND (
                UPPER(TRIM(COALESCE(punto_medida, ''))) = ?
+               OR UPPER(TRIM(COALESCE(punto_medida, ''))) LIKE ?
                OR (
                    UPPER(TRIM(COALESCE(agente_contraparte, ''))) = '6GPANAM'
                    AND COALESCE(TRIM(punto_medida), '') = ''
                )
            )
-         GROUP BY SUBSTR(TRIM(CAST(fecha_hora AS TEXT)), 1, 19)
+         GROUP BY fecha_hora
         """,
-        [f_ini, f_fin, pto],
+        [f_ini, f_fin, pto, like_pto],
     )
     mapa_red = {}
     if not df_red.empty:
         for _, r in df_red.iterrows():
-            fh = _limpiar_str(r.get("fh_norm"))
+            fh = _fh_clave(r.get("fecha_hora"))
             if fh:
                 val_red = pd.to_numeric(r.get("mw_red"), errors="coerce")
-                mapa_red[fh] = float(val_red) if pd.notna(val_red) else 0.0
+                red_num = float(val_red) if pd.notna(val_red) else 0.0
+                mapa_red[fh] = mapa_red.get(fh, 0.0) + red_num
 
-    # 4. Evaluación hora por hora del mes completo
+    # 4. Cálculo hora por hora del mes completo sobre la potencia base (`mw_base`)
     horas_efectivas = 0.0
     horas_con_reduccion = 0
     mwh_reducidos_mes = 0.0
@@ -407,6 +422,7 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
     finally:
         cur.close()
 
+    # MW calculados a pagar a partir de la potencia base y las horas efectivas
     mw_pagar = mw_base * (horas_efectivas / horas_totales) if horas_totales > 0 else 0.0
     total_usd = mw_pagar * TARIFA_POTENCIA_6GPANAM
 
