@@ -5,6 +5,7 @@ import io
 import hmac
 import tempfile
 import contextlib
+import calendar
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -67,6 +68,8 @@ st.set_page_config(page_title="Gestión Histórica MER", page_icon="⚡", layout
 MAX_BYTES_DECL = 10 * 1024 * 1024  # 10 MB para declaraciones (.xlsx, .xlsm, .xml)
 MAX_BYTES_ZIP = 25 * 1024 * 1024   # 25 MB por archivo ZIP en ingesta
 
+TARIFA_POTENCIA_6GPANAM_USD_MW_MES = 8780.00
+
 CLAVES_SESION_LIMPIABLES = [
     "pdf_diario_ag_bytes",
     "pdf_diario_ag_nombre",
@@ -124,12 +127,72 @@ def limpiar_descarga(clave_bytes, clave_nombre):
 
 
 def _formato_preview_3dec_mwh(df_prev, col_etiqueta):
-    """Formatea toda energía (MWh) a 3 decimales y precios/montos (US$/MWh, Total US$) a 2 decimales."""
+    """Formatea toda energía/potencia (MWh) a 3 decimales y precios/montos (US$/MWh, Total US$) a 2 decimales."""
     return {
         col: ("{:,.3f}" if "(MWh)" in col or "[MWh]" in col else "{:,.2f}")
         for col in df_prev.columns
         if col != col_etiqueta
     }
+
+
+def _construir_fila_cargo_potencia_6gpanam(
+    columnas,
+    col_etiqueta,
+    mw_base,
+    horas_disponibles,
+    horas_totales_mes,
+    prefijo_agente=None,
+):
+    """
+    Construye la fila 'Cargo por Potencia' para 6GPANAM:
+      - Potencia a pagar = mw_base * (horas_disponibles / horas_totales_mes)
+      - Valor unitario = $8,780.00
+      - Total US$ = Potencia a pagar * $8,780.00
+    """
+    horas_tot = max(float(horas_totales_mes or 1.0), 1.0)
+    horas_disp = max(0.0, min(float(horas_disponibles or 0.0), horas_tot))
+    factor_disp = horas_disp / horas_tot
+    potencia_a_pagar = float(mw_base or 0.0) * factor_disp
+    valor_unitario = TARIFA_POTENCIA_6GPANAM_USD_MW_MES
+    total_usd = potencia_a_pagar * valor_unitario
+
+    fila = {col: "" for col in columnas}
+    fila[col_etiqueta] = "Cargo por Potencia"
+
+    candidatos_mwh = []
+    candidatos_precio = []
+    candidatos_total = []
+
+    for col in columnas:
+        if col == col_etiqueta:
+            continue
+        col_low = col.lower()
+        if prefijo_agente and not col.startswith(prefijo_agente):
+            continue
+        if "6gpanam" in col_low or not prefijo_agente:
+            if "[mwh]" in col_low or "(mwh)" in col_low or "cont." in col_low:
+                candidatos_mwh.append(col)
+            elif "[us$/mwh]" in col_low or "(us$/mwh)" in col_low or "us$/mwh" in col_low:
+                candidatos_precio.append(col)
+            elif "[total us$]" in col_low or "(total us$)" in col_low or "total us$" in col_low:
+                candidatos_total.append(col)
+
+    # Respaldo si no hubo columnas filtradas por prefijo
+    if not candidatos_mwh:
+        candidatos_mwh = [c for c in columnas if c != col_etiqueta and ("[mwh]" in c.lower() or "(mwh)" in c.lower())]
+    if not candidatos_precio:
+        candidatos_precio = [c for c in columnas if c != col_etiqueta and ("us$/mwh" in c.lower())]
+    if not candidatos_total:
+        candidatos_total = [c for c in columnas if c != col_etiqueta and ("total us$" in c.lower())]
+
+    if candidatos_mwh:
+        fila[candidatos_mwh[0]] = potencia_a_pagar
+    if candidatos_precio:
+        fila[candidatos_precio[0]] = valor_unitario
+    if candidatos_total:
+        fila[candidatos_total[0]] = total_usd
+
+    return fila, potencia_a_pagar, valor_unitario, total_usd
 
 
 def _obtener_precios_contratos_desde_ofertas(conn, fecha_inicio=None, fecha_fin=None):
@@ -1563,6 +1626,28 @@ with tab_reportes:
                         args=("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre"),
                     )
 
+            horas_tot_m_ag = float(calendar.monthrange(anio_m_ag, mes_m_ag)[1] * 24)
+            col_pot_m1, col_pot_m2, col_pot_m3 = st.columns(3)
+            with col_pot_m1:
+                mw_base_m_ag = st.number_input(
+                    "MW Base Cargo Potencia 6GPANAM:",
+                    min_value=0.0,
+                    value=50.0,
+                    step=1.0,
+                    key="pot_mw_base_mensual_ag",
+                )
+            with col_pot_m2:
+                horas_disp_m_ag = st.number_input(
+                    f"Horas Disponibles Mes ({int(horas_tot_m_ag)}h totales):",
+                    min_value=0.0,
+                    max_value=horas_tot_m_ag,
+                    value=horas_tot_m_ag,
+                    step=0.5,
+                    key="pot_horas_disp_mensual_ag",
+                )
+            with col_pot_m3:
+                st.metric("Tarifa Cargo Potencia 6GPANAM", f"${TARIFA_POTENCIA_6GPANAM_USD_MW_MES:,.2f} / MW-mes")
+
             if ag_mensual_sel:
                 datos_mensual_prev = cargar_datos_mensuales_agente_cache(anio_m_ag, mes_m_ag, ag_mensual_sel)
                 df_m_prev = datos_mensual_prev["df_resumen"].copy()
@@ -1571,8 +1656,8 @@ with tab_reportes:
                     for col_m in df_m_prev.columns:
                         if col_m == "Fecha":
                             continue
-                        if "(US$/MWh)" in col_m:
-                            col_mwh_ref = col_m.replace("(US$/MWh)", "(MWh)")
+                        if "(US$/MWh)" in col_m or "[US$/MWh]" in col_m:
+                            col_mwh_ref = col_m.replace("(US$/MWh)", "(MWh)").replace("[US$/MWh]", "[MWh]")
                             tot_m_ref = df_m_prev[col_mwh_ref].sum() if col_mwh_ref in df_m_prev.columns else 0.0
                             fila_tot_m[col_m] = (
                                 float((df_m_prev[col_m] * df_m_prev[col_mwh_ref]).sum() / tot_m_ref)
@@ -1581,13 +1666,40 @@ with tab_reportes:
                             )
                         else:
                             fila_tot_m[col_m] = float(df_m_prev[col_m].sum())
-                    df_m_prev = pd.concat([df_m_prev, pd.DataFrame([fila_tot_m])], ignore_index=True)
+
+                    fila_pot_m, _, _, _ = _construir_fila_cargo_potencia_6gpanam(
+                        columnas=df_m_prev.columns.tolist(),
+                        col_etiqueta="Fecha",
+                        mw_base=mw_base_m_ag,
+                        horas_disponibles=horas_disp_m_ag,
+                        horas_totales_mes=horas_tot_m_ag,
+                        prefijo_agente=None,
+                    )
+
+                    df_m_prev = pd.concat(
+                        [df_m_prev, pd.DataFrame([fila_tot_m]), pd.DataFrame([fila_pot_m])],
+                        ignore_index=True,
+                    )
+
+                    def _fmt_mensual_celda(val, fmt_num):
+                        if isinstance(val, str):
+                            return val
+                        if val is None or pd.isna(val) or val == "":
+                            return ""
+                        return fmt_num.format(float(val))
+
+                    fmt_dict_m = {}
+                    for col_m in df_m_prev.columns:
+                        if col_m == "Fecha":
+                            continue
+                        pat = "{:,.3f}" if ("(MWh)" in col_m or "[MWh]" in col_m) else "{:,.2f}"
+                        fmt_dict_m[col_m] = lambda v, p=pat: _fmt_mensual_celda(v, p)
 
                     st.dataframe(
-                        df_m_prev.style.format(_formato_preview_3dec_mwh(df_m_prev, "Fecha")),
+                        df_m_prev.style.format(fmt_dict_m),
                         use_container_width=True,
                         hide_index=True,
-                        height=310,
+                        height=330,
                     )
             else:
                 st.info("No hay agentes con registros para el país seleccionado.")
@@ -1694,6 +1806,28 @@ with tab_reportes:
                 args=("pdf_todos_ag_bytes", "pdf_todos_ag_nombre"),
             )
 
+            horas_tot_t_ag = float(calendar.monthrange(anio_t_ag, mes_t_ag)[1] * 24)
+            col_pot_t1, col_pot_t2, col_pot_t3 = st.columns(3)
+            with col_pot_t1:
+                mw_base_t_ag = st.number_input(
+                    "MW Base Cargo Potencia 6GPANAM:",
+                    min_value=0.0,
+                    value=50.0,
+                    step=1.0,
+                    key="pot_mw_base_todos_ag",
+                )
+            with col_pot_t2:
+                horas_disp_t_ag = st.number_input(
+                    f"Horas Disponibles Mes ({int(horas_tot_t_ag)}h totales):",
+                    min_value=0.0,
+                    max_value=horas_tot_t_ag,
+                    value=horas_tot_t_ag,
+                    step=0.5,
+                    key="pot_horas_disp_todos_ag",
+                )
+            with col_pot_t3:
+                st.metric("Tarifa Cargo Potencia 6GPANAM", f"${TARIFA_POTENCIA_6GPANAM_USD_MW_MES:,.2f} / MW-mes")
+
             if ags_cons_sel:
                 datos_todos_prev = cargar_datos_mensuales_todos_agentes_cache(
                     anio_t_ag, mes_t_ag, tuple(ags_cons_sel), "3"
@@ -1704,8 +1838,8 @@ with tab_reportes:
                     for col_t in df_t_prev.columns:
                         if col_t == "Fecha":
                             continue
-                        if "(US$/MWh)" in col_t:
-                            col_mwh_ref = col_t.replace("(US$/MWh)", "(MWh)")
+                        if "(US$/MWh)" in col_t or "[US$/MWh]" in col_t:
+                            col_mwh_ref = col_t.replace("(US$/MWh)", "(MWh)").replace("[US$/MWh]", "[MWh]")
                             tot_m_ref = df_t_prev[col_mwh_ref].sum() if col_mwh_ref in df_t_prev.columns else 0.0
                             fila_tot_t[col_t] = (
                                 float((df_t_prev[col_t] * df_t_prev[col_mwh_ref]).sum() / tot_m_ref)
@@ -1714,13 +1848,40 @@ with tab_reportes:
                             )
                         else:
                             fila_tot_t[col_t] = float(df_t_prev[col_t].sum())
-                    df_t_prev = pd.concat([df_t_prev, pd.DataFrame([fila_tot_t])], ignore_index=True)
+
+                    fila_pot_t, _, _, _ = _construir_fila_cargo_potencia_6gpanam(
+                        columnas=df_t_prev.columns.tolist(),
+                        col_etiqueta="Fecha",
+                        mw_base=mw_base_t_ag,
+                        horas_disponibles=horas_disp_t_ag,
+                        horas_totales_mes=horas_tot_t_ag,
+                        prefijo_agente="3DENEE" if "3DENEE" in [limpiar_codigo(a).upper() for a in ags_cons_sel] else None,
+                    )
+
+                    df_t_prev = pd.concat(
+                        [df_t_prev, pd.DataFrame([fila_tot_t]), pd.DataFrame([fila_pot_t])],
+                        ignore_index=True,
+                    )
+
+                    def _fmt_todos_celda(val, fmt_num):
+                        if isinstance(val, str):
+                            return val
+                        if val is None or pd.isna(val) or val == "":
+                            return ""
+                        return fmt_num.format(float(val))
+
+                    fmt_dict_t = {}
+                    for col_t in df_t_prev.columns:
+                        if col_t == "Fecha":
+                            continue
+                        pat = "{:,.3f}" if ("(MWh)" in col_t or "[MWh]" in col_t) else "{:,.2f}"
+                        fmt_dict_t[col_t] = lambda v, p=pat: _fmt_todos_celda(v, p)
 
                     st.dataframe(
-                        df_t_prev.style.format(_formato_preview_3dec_mwh(df_t_prev, "Fecha")),
+                        df_t_prev.style.format(fmt_dict_t),
                         use_container_width=True,
                         hide_index=True,
-                        height=310,
+                        height=330,
                     )
 
         st.divider()
