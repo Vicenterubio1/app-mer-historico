@@ -315,12 +315,11 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
     """
     Calcula automáticamente las horas disponibles/efectivas y los MW a pagar sobre la potencia base:
     1. Si existen ofertas horarias en `dim_precios_ofertas_horarios` para el nodo/punto del mes,
-       toma la disponibilidad horaria ofertada (`min(1.0, disponibilidad_mw / mw_base)`),
-       aplicando penalización si hubo reducción en `fact_reduccion_contratos`.
+       toma la disponibilidad horaria ofertada (`min(1.0, disponibilidad_mw / mw_base)`).
     2. Si no hay ofertas cargadas para ese mes, evalúa `fact_reduccion_contratos` (`mw_reducidos / mw_programados`)
        y `fact_contratos_tcp` (retiros 'r' de `6GPANAM` en ese punto de medida: `mw_predespachados / mw_requerida`
        o `mw_declarada / mw_base`).
-    3. Las horas sin registros en ninguna fuente del mes aportan 0.0 horas (no asume 720h por defecto).
+    3. Las horas sin registros en ninguna fuente del mes aportan 0.0 horas.
     """
     asegurar_tablas_potencia(conn)
     pto = _limpiar_str(punto_medida).upper()
