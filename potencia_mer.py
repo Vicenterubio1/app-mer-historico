@@ -112,26 +112,7 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                 val_red = pd.to_numeric(r.get("mw_red"), errors="coerce")
                 mapa_red[fh] = float(val_red) if pd.notna(val_red) else 0.0
 
-    # 4. Horas efectivas previamente guardadas en fact_potencia_horaria_mer
-    df_pot_hist = _safe_df(
-        """
-        SELECT SUBSTR(TRIM(CAST(fecha_hora AS TEXT)), 1, 19) AS fh_norm,
-               factor_disponibilidad
-          FROM fact_potencia_horaria_mer
-         WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) BETWEEN ? AND ?
-           AND UPPER(TRIM(COALESCE(punto_medida, ''))) = ?
-        """,
-        [f_ini, f_fin, pto],
-    )
-    mapa_pot_hist = {}
-    if not df_pot_hist.empty:
-        for _, r in df_pot_hist.iterrows():
-            fh = _limpiar_str(r.get("fh_norm"))
-            if fh:
-                val_f = pd.to_numeric(r.get("factor_disponibilidad"), errors="coerce")
-                mapa_pot_hist[fh] = float(val_f) if pd.notna(val_f) else 1.0
-
-    # 5. Evaluación hora por hora del mes completo
+    # 4. Evaluación hora por hora del mes completo
     horas_efectivas = 0.0
     horas_con_reduccion = 0
     mwh_reducidos_mes = 0.0
@@ -143,6 +124,8 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
             for h in range(24):
                 fh = f"{fecha_dia} {h:02d}:00:00"
                 mw_red_h = float(mapa_red.get(fh, 0.0) or 0.0)
+                tiene_tcp = fh in mapa_tcp
+                mw_tcp_h = float(mapa_tcp[fh]["mw_pred"] or 0.0) if tiene_tcp else 0.0
 
                 if fh in mapa_of:
                     disp_of = float(mapa_of[fh] or 0.0)
@@ -150,23 +133,17 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                     disp_neta = max(0.0, disp_h - mw_red_h)
                     factor = (disp_neta / mw_base) if mw_base > 0 else 1.0
                     fuente = "OFERTA+REDUCCION" if mw_red_h > 0 else "OFERTA"
-                elif fh in mapa_tcp:
-                    info_t = mapa_tcp[fh]
-                    ref_tcp = max(info_t["mw_req"], info_t["mw_decl"], info_t["mw_pred"])
-                    if mw_base > 0:
-                        disp_tcp = min(ref_tcp, mw_base) if ref_tcp > 0 else mw_base
-                        disp_neta = max(0.0, disp_tcp - mw_red_h)
-                        factor = disp_neta / mw_base
-                    else:
-                        factor = 1.0
-                    fuente = "TCP+REDUCCION" if mw_red_h > 0 else "TCP"
-                elif fh in mapa_pot_hist:
-                    factor = max(0.0, min(1.0, float(mapa_pot_hist[fh] or 0.0)))
-                    fuente = "HISTORICO"
                 else:
                     disp_neta = max(0.0, mw_base - mw_red_h) if mw_base > 0 else 0.0
                     factor = (disp_neta / mw_base) if mw_base > 0 else 1.0
-                    fuente = "REDUCCION" if mw_red_h > 0 else "BASE"
+                    if mw_red_h > 0 and tiene_tcp:
+                        fuente = "TCP+REDUCCION"
+                    elif mw_red_h > 0:
+                        fuente = "REDUCCION"
+                    elif tiene_tcp:
+                        fuente = "TCP"
+                    else:
+                        fuente = "BASE"
 
                 factor = max(0.0, min(1.0, float(factor)))
                 horas_efectivas += factor
@@ -174,7 +151,7 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                     horas_con_reduccion += 1
                     mwh_reducidos_mes += mw_red_h
 
-                if fh in mapa_of or fh in mapa_tcp or mw_red_h > 1e-9:
+                if fh in mapa_of or tiene_tcp or mw_red_h > 1e-9:
                     ejecutar_sql(
                         cur,
                         """
@@ -198,7 +175,7 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                             pto,
                             mw_base,
                             float(mapa_of.get(fh, 0.0) or 0.0),
-                            float(mapa_tcp.get(fh, {}).get("mw_pred", 0.0) or 0.0),
+                            mw_tcp_h,
                             mw_red_h,
                             factor,
                             fuente,
