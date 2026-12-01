@@ -141,7 +141,7 @@ def generar_pdf_informe_compra_venta(
     elementos.append(tabla_encabezado)
     elementos.append(Spacer(1, 0.08 * inch))
 
-    fila_hdr_1 = ["FECHA", "HORA", "RETIROS", "", "TOTAL\nCOMPRAS", "INYECCIONES", "", "TOTAL\nVENTAS"]
+    fila_hdr_1 = ["FECHA", "HORA", "COMPRAS", "", "TOTAL\nCOMPRAS", "VENTAS", "", "TOTAL\nVENTAS"]
     fila_hdr_2 = ["", "", "CONTRATOS", "OPORTUNIDAD", "", "CONTRATOS", "OPORTUNIDAD", ""]
     fila_hdr_3 = ["", "", "MWh", "MWh", "MWh", "MWh", "MWh", "MWh"]
 
