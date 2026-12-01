@@ -1745,10 +1745,17 @@ with tab_reportes:
                 mes_num_cnd = int(mes_sel.split("-")[1])
 
             with col_cnd2:
-                lista_ag_nac = sorted(pares_tcp["agente_nac"].unique().tolist())
+                lista_ag_nac = sorted([
+                    ag for ag in pares_tcp["agente_nac"].unique().tolist()
+                    if limpiar_codigo(ag).upper().startswith("3")
+                ])
+                if not lista_ag_nac:
+                    lista_ag_nac = sorted(pares_tcp["agente_nac"].unique().tolist())
+                idx_def_cnd = lista_ag_nac.index("3DENEE") if "3DENEE" in lista_ag_nac else 0
                 ag_nac_sel = st.selectbox(
                     "Agente Nacional (Receptor):",
                     options=lista_ag_nac,
+                    index=idx_def_cnd,
                     format_func=fmt_ag,
                     key="cnd_ag_nac",
                 )
