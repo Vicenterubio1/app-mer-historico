@@ -1,9 +1,9 @@
 import calendar
 import re
-from datetime import datetime
 import pandas as pd
 
-from db_mer import ejecutar_consulta_df, ejecutar_sql
+from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres
+from ofertas_mer import _canonizar_nodo, expandir_alias_nodo, listar_nodos_ofertas_disponibles
 
 TARIFA_POTENCIA_6GPANAM = 8780.0  # US$/MW-mes
 
@@ -11,6 +11,15 @@ DEFAULT_CONTRATOS_6GPANAM = {
     "3_3183_012": 30.0,  # Copán
     "3_3310_006": 20.0,  # Prados
 }
+
+MAPA_PTO_NODO_OFERTA = {
+    "3_3183_012": "COPAN",
+    "3_3310_006": "PRADOS",
+}
+
+
+def _tabla_ofertas_ref(conn):
+    return "mer.dim_precios_ofertas_horarios" if es_postgres(conn) else "dim_precios_ofertas_horarios"
 
 
 def asegurar_tablas_potencia(conn):
@@ -208,7 +217,7 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
     """
     Calcula las horas efectivas disponibles y el cargo por potencia mensual para un punto de medida
     de 6GPANAM integrando:
-      1. Disponibilidad declarada en ofertas de contratos (fact_ofertas_mer).
+      1. Disponibilidad declarada en ofertas de contratos (dim_precios_ofertas_horarios).
       2. Vigencia/despacho en la hoja TCP (fact_contratos_tcp) para 6GPANAM.
       3. Recortes horarios registrados en la hoja REDUCCION-CONTRATOS (fact_reduccion_contratos).
     """
@@ -225,18 +234,24 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
     f_fin = f"{int(anio):04d}-{int(mes):02d}-{ultimo_dia:02d}"
     horas_totales = float(ultimo_dia * 24)
 
-    # 1. Consultar disponibilidad cargada en ofertas semanales
+    # 1. Consultar disponibilidad cargada en dim_precios_ofertas_horarios
+    nodo_base = MAPA_PTO_NODO_OFERTA.get(pto, _canonizar_nodo(pto))
+    nodos_disp_bd = listar_nodos_ofertas_disponibles(conn)
+    candidatos_nodo = expandir_alias_nodo(nodo_base, nodos_disponibles=nodos_disp_bd) or [nodo_base]
+
     df_of = pd.DataFrame()
     try:
+        tbl_of = _tabla_ofertas_ref(conn)
+        placeholders = ", ".join(["?"] * len(candidatos_nodo))
         df_of = ejecutar_consulta_df(
-            """
+            f"""
             SELECT fecha_operacion, hora, disponibilidad_mw
-              FROM fact_ofertas_mer
-             WHERE UPPER(TRIM(codigo_nodo)) = ?
+              FROM {tbl_of}
+             WHERE UPPER(TRIM(nodo)) IN ({placeholders})
                AND fecha_operacion BETWEEN ? AND ?
             """,
             conn,
-            params=[pto, f_ini, f_fin],
+            params=candidatos_nodo + [f_ini, f_fin],
         )
     except Exception:
         try:
