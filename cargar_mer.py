@@ -14,6 +14,7 @@ from db_mer import (
     es_postgres,
     ESQUEMA_PG,
 )
+from potencia_mer import parsear_y_guardar_reduccion_contratos
 
 MAPA_OSOM_PAIS = {
     "OSO001": "GT",
@@ -418,6 +419,33 @@ def _insertar_df_en_tabla(cur, tabla, df):
     insertar_lote(cur, tabla, cols, filas)
 
 
+def _asegurar_reduccion_cargada(conn, cur, xl, fecha_op, osom, pais):
+    """Sincroniza REDUCCION-CONTRATOS si no hay filas guardadas para esa fecha y OSOM."""
+    try:
+        ejecutar_sql(
+            cur,
+            "SELECT COUNT(*) FROM fact_reduccion_contratos WHERE fecha_operacion = ? AND codigo_osom = ?",
+            (fecha_op, osom),
+        )
+        cnt = (cur.fetchone()[0] or 0)
+        if cnt == 0:
+            n_red = parsear_y_guardar_reduccion_contratos(
+                conn=conn,
+                xl_file=xl,
+                fecha_operacion=fecha_op,
+                codigo_osom=osom,
+                pais=pais,
+            )
+            if n_red > 0:
+                print(f"   -> REDUCCION-CONTRATOS: {n_red} registro(s) guardados para {fecha_op} ({osom})")
+    except Exception as e_red:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print(f"   -> Aviso REDUCCION-CONTRATOS ({fecha_op} {osom}): {e_red}")
+
+
 def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacion_eor):
     fecha_op, osom, pais = extraer_metadatos_nombre(nombre_excel)
     if not fecha_op or not osom:
@@ -455,6 +483,8 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
             )
             tiene_cols = (cur.fetchone()[0] or 0) > 0
             if tiene_cols:
+                xl_chk = pd.ExcelFile(io.BytesIO(contenido_bytes))
+                _asegurar_reduccion_cargada(conn, cur, xl_chk, fecha_op, osom, pais)
                 print(f"[SKIP] {nombre_excel} (idéntico al ya cargado)")
                 cur.close()
                 return
@@ -464,6 +494,7 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
                 (df_tcp_pre["tipo_oferta"].str.strip() == "").all()
                 and (df_tcp_pre["punto_medida_contraparte"].str.strip() == "").all()
             ):
+                _asegurar_reduccion_cargada(conn, cur, xl, fecha_op, osom, pais)
                 print(f"[SKIP] {nombre_excel} (idéntico al ya cargado)")
                 cur.close()
                 return
@@ -511,7 +542,6 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
         _insertar_df_en_tabla(cur, "fact_flujos_rtr", df_rtr)
 
     try:
-        from potencia_mer import parsear_y_guardar_reduccion_contratos
         n_red = parsear_y_guardar_reduccion_contratos(
             conn=conn,
             xl_file=xl,
