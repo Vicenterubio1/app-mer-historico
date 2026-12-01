@@ -25,6 +25,8 @@ from reporte_diario_agente_pdf import (
     MESES_LARGO_ES,
 )
 
+TARIFA_POTENCIA_6GPANAM = 8780.00
+
 
 def _obtener_codigos_agentes_nacionales(conn, anio, mes, pais_prefijo="3"):
     """Obtiene los códigos de agentes nacionales (por defecto '3' = HN) presentes en el mes o en catálogo."""
@@ -79,6 +81,15 @@ def _obtener_codigos_agentes_nacionales(conn, anio, mes, pais_prefijo="3"):
 
     orden_prioridad = {"3DENEE": 0, "3GENEE": 1}
     return sorted(codigos, key=lambda x: (orden_prioridad.get(x, 99), x))
+
+
+def _calcular_cargo_potencia_6gpanam(anio, mes, mw_base=50.0, horas_disponibles=None):
+    horas_tot = float(calendar.monthrange(int(anio), int(mes))[1] * 24)
+    horas_disp = horas_tot if horas_disponibles is None else max(0.0, min(float(horas_disponibles), horas_tot))
+    factor = horas_disp / horas_tot if horas_tot > 0 else 1.0
+    mw_pagar = float(mw_base or 0.0) * factor
+    total_usd = mw_pagar * TARIFA_POTENCIA_6GPANAM
+    return mw_pagar, TARIFA_POTENCIA_6GPANAM, total_usd
 
 
 def construir_datos_mensuales_todos_agentes(conn, anio, mes, agentes=None, pais_prefijo="3"):
@@ -251,10 +262,12 @@ def generar_pdf_mensual_todos_agentes_cnd(
     ruta_logo="logo_cnd.png",
     elaborado_por="",
     ruta_salida=None,
+    mw_base_6gpanam=50.0,
+    horas_disponibles_6gpanam=None,
 ):
     """
     Genera el PDF institucional en UNA SOLA HOJA condensando por día las transacciones
-    de todos los agentes nacionales (ej. 3DENEE y 3GENEE), con 3 decimales en energía (MWh).
+    de todos los agentes nacionales (ej. 3DENEE y 3GENEE), incluyendo fila Cargo por Potencia tras TOTAL.
     """
     datos = construir_datos_mensuales_todos_agentes(
         conn, anio, mes, agentes=agentes, pais_prefijo=pais_prefijo
@@ -463,6 +476,21 @@ def generar_pdf_mensual_todos_agentes_cnd(
         ])
     data_tabla.append(fila_tot)
 
+    # Fila Cargo por Potencia (6GPANAM) después de TOTAL
+    mw_pagar, valor_unit, total_pot_usd = _calcular_cargo_potencia_6gpanam(
+        anio=anio_int,
+        mes=mes_int,
+        mw_base=mw_base_6gpanam,
+        horas_disponibles=horas_disponibles_6gpanam,
+    )
+    fila_pot = ["Cargo por Potencia"] + [""] * (len(fila_tot) - 1)
+    idx_ag_pot = next((i for i, a in enumerate(lista_ag) if "3DENEE" in a), 0)
+    base_ag_col = 1 + (idx_ag_pot * 8)
+    fila_pot[base_ag_col] = f"{mw_pagar:,.3f}"
+    fila_pot[base_ag_col + 3] = f"{valor_unit:,.2f}"
+    fila_pot[base_ag_col + 4] = f"{total_pot_usd:,.2f}"
+    data_tabla.append(fila_pot)
+
     suma_pesos = sum(pesos) or 1.0
     col_widths = [ancho_util * (p / suma_pesos) for p in pesos]
 
@@ -473,15 +501,16 @@ def generar_pdf_mensual_todos_agentes_cnd(
         ("BOX", (0, 0), (-1, -1), 0.9, colors.black),
         ("BOX", (0, 0), (-1, 3), 0.9, colors.black),
         ("FONTNAME", (0, 0), (-1, 3), "Helvetica-Bold"),
-        ("FONTNAME", (0, 4), (-1, -2), "Helvetica"),
-        ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
+        ("FONTNAME", (0, 4), (-1, -3), "Helvetica"),
+        ("FONTNAME", (0, -2), (-1, -1), "Helvetica-Bold"),
         ("FONTSIZE", (0, 4), (-1, -1), 5.2),
         ("ALIGN", (0, 0), (-1, 3), "CENTER"),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("ALIGN", (0, 4), (0, -1), "CENTER"),
         ("ALIGN", (1, 4), (-1, -1), "RIGHT"),
         ("BACKGROUND", (0, 0), (-1, 3), colors.HexColor("#F8FAFC")),
-        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#EEF2F6")),
+        ("BACKGROUND", (0, -2), (-1, -2), colors.HexColor("#EEF2F6")),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#E2E8F0")),
         ("TOPPADDING", (0, 0), (-1, 3), 0.8),
         ("BOTTOMPADDING", (0, 0), (-1, 3), 0.8),
         ("TOPPADDING", (0, 4), (-1, -1), 0.55),
