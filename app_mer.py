@@ -166,8 +166,8 @@ def _construir_filas_cargo_potencia_6gpanam(
 ):
     """
     Construye las dos filas de 'Cargo por Potencia' (una por punto de medida) con unidades:
-    - Fila 1: 30 MW | 8,780 US$/MW | US$ 263,400.00
-    - Fila 2: 20 MW | 8,780 US$/MW | US$ 175,600.00
+- Fila 1: 30 MW | 8,780 US$/MW | US$ 263,400.00
+- Fila 2: 20 MW | 8,780 US$/MW | US$ 175,600.00
     """
     horas_tot = max(float(horas_totales_mes or 1.0), 1.0)
     valor_unitario = TARIFA_POTENCIA_6GPANAM_USD_MW_MES
@@ -1645,8 +1645,13 @@ with tab_reportes:
                     )
 
             horas_tot_m_ag = float(calendar.monthrange(anio_m_ag, mes_m_ag)[1] * 24)
+            pto_ini_1_m = st.session_state.get("pot_pto_1_mensual_ag", "3_3183_012")
+            pto_ini_2_m = st.session_state.get("pot_pto_2_mensual_ag", "3_3310_006")
+            mw_ini_1_m = float(st.session_state.get("pot_mw_base_1_mensual_ag", 30.0))
+            mw_ini_2_m = float(st.session_state.get("pot_mw_base_2_mensual_ag", 20.0))
+
             info_pot_m1, info_pot_m2 = cargar_horas_potencia_bd_cache(
-                anio_m_ag, mes_m_ag, "3_3183_012", 30.0, "3_3310_006", 20.0
+                anio_m_ag, mes_m_ag, pto_ini_1_m, mw_ini_1_m, pto_ini_2_m, mw_ini_2_m
             )
             h_def_1_m = min(float(info_pot_m1.get("horas_efectivas", horas_tot_m_ag)), horas_tot_m_ag)
             h_def_2_m = min(float(info_pot_m2.get("horas_efectivas", horas_tot_m_ag)), horas_tot_m_ag)
@@ -1877,8 +1882,13 @@ with tab_reportes:
                 mes_t_ag = int(mes_todos_sel.split("-")[1])
 
             horas_tot_t_ag = float(calendar.monthrange(anio_t_ag, mes_t_ag)[1] * 24)
+            pto_ini_1_t = st.session_state.get("pot_pto_1_todos_ag", "3_3183_012")
+            pto_ini_2_t = st.session_state.get("pot_pto_2_todos_ag", "3_3310_006")
+            mw_ini_1_t = float(st.session_state.get("pot_mw_base_1_todos_ag", 30.0))
+            mw_ini_2_t = float(st.session_state.get("pot_mw_base_2_todos_ag", 20.0))
+
             info_pot_t1, info_pot_t2 = cargar_horas_potencia_bd_cache(
-                anio_t_ag, mes_t_ag, "3_3183_012", 30.0, "3_3310_006", 20.0
+                anio_t_ag, mes_t_ag, pto_ini_1_t, mw_ini_1_t, pto_ini_2_t, mw_ini_2_t
             )
             h_def_1_t = min(float(info_pot_t1.get("horas_efectivas", horas_tot_t_ag)), horas_tot_t_ag)
             h_def_2_t = min(float(info_pot_t2.get("horas_efectivas", horas_tot_t_ag)), horas_tot_t_ag)
@@ -1975,6 +1985,12 @@ with tab_reportes:
                             agentes=ags_a_generar,
                             ruta_logo="logo_cnd.png",
                             elaborado_por=usuario_actual.get("nombre", ""),
+                            mw_base_3183_012=mw_base_1_t_ag,
+                            horas_disp_3183_012=horas_disp_1_t_ag,
+                            punto_medida_3183_012=pto_medida_1_t_ag,
+                            mw_base_3310_006=mw_base_2_t_ag,
+                            horas_disp_3310_006=horas_disp_2_t_ag,
+                            punto_medida_3310_006=pto_medida_2_t_ag,
                         )
                     finally:
                         c_ta_pdf.close()
@@ -3060,9 +3076,9 @@ if es_admin and tab_ingesta is not None:
         st.subheader("Cargar Predespachos Regionales (PUB004-*.zip)")
         st.markdown("""
         Arrastra aquí los archivos `.zip` descargados del EOR (máx. 25 MB por archivo). El sistema detectará automáticamente:
-        - **Nuevos días operativos** (`[NUEVO]`)
-        - **Modificaciones o redespachos** publicados más tarde (`[UPDATE]`), reemplazando las versiones obsoletas.
-        - **Archivos ya existentes o más antiguos** (`[SKIP]`), omitiéndolos para proteger las versiones vigentes.
+- **Nuevos días operativos** (`[NUEVO]`)
+- **Modificaciones o redespachos** publicados más tarde (`[UPDATE]`), reemplazando las versiones obsoletas.
+- **Archivos ya existentes o más antiguos** (`[SKIP]`), omitiéndolos para proteger las versiones vigentes.
         """)
 
         archivos_subidos = st.file_uploader(
