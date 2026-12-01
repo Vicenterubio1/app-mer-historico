@@ -236,7 +236,7 @@ def _construir_filas_cargo_potencia_6gpanam(
 
 @st.cache_data(ttl=120, show_spinner=False)
 def cargar_horas_potencia_bd_cache(anio, mes, pto_1, mw_1, pto_2, mw_2):
-    """Obtiene las horas efectivas mensuales desde BD (fact_potencia_horaria_mer)."""
+    """Obtiene las horas efectivas mensuales desde BD."""
     c = obtener_conexion()
     try:
         try:
@@ -247,15 +247,38 @@ def cargar_horas_potencia_bd_cache(anio, mes, pto_1, mw_1, pto_2, mw_2):
         asegurar_tablas_potencia(c)
         r1 = calcular_potencia_mensual_bd(c, int(anio), int(mes), pto_1, mw_base_default=float(mw_1))
         r2 = calcular_potencia_mensual_bd(c, int(anio), int(mes), pto_2, mw_base_default=float(mw_2))
+        if isinstance(r1, dict):
+            r1["_error"] = None
+        if isinstance(r2, dict):
+            r2["_error"] = None
         return r1, r2
-    except Exception:
+    except Exception as e:
         horas_tot = float(calendar.monthrange(int(anio), int(mes))[1] * 24)
+        err_msg = str(e)
         return (
-            {"horas_efectivas": horas_tot, "horas_totales": horas_tot, "mw_pagar": float(mw_1), "total_usd": float(mw_1) * TARIFA_POTENCIA_6GPANAM},
-            {"horas_efectivas": horas_tot, "horas_totales": horas_tot, "mw_pagar": float(mw_2), "total_usd": float(mw_2) * TARIFA_POTENCIA_6GPANAM},
+            {
+                "horas_efectivas": 0.0,
+                "horas_totales": horas_tot,
+                "mw_pagar": 0.0,
+                "total_usd": 0.0,
+                "_error": err_msg,
+            },
+            {
+                "horas_efectivas": 0.0,
+                "horas_totales": horas_tot,
+                "mw_pagar": 0.0,
+                "total_usd": 0.0,
+                "_error": err_msg,
+            },
         )
     finally:
         c.close()
+
+
+def _sincronizar_horas_input(clave_widget, horas_bd):
+    """Mantiene sincronizado el valor por defecto del input de horas cuando cambia el mes o se recalculan horas en BD."""
+    if clave_widget not in st.session_state:
+        st.session_state[clave_widget] = float(horas_bd)
 
 
 def _obtener_precios_contratos_desde_ofertas(conn, fecha_inicio=None, fecha_fin=None):
@@ -1656,6 +1679,22 @@ with tab_reportes:
             h_def_1_m = min(float(info_pot_m1.get("horas_efectivas", horas_tot_m_ag)), horas_tot_m_ag)
             h_def_2_m = min(float(info_pot_m2.get("horas_efectivas", horas_tot_m_ag)), horas_tot_m_ag)
 
+            key_h1_m = f"pot_horas_disp_1_mensual_ag_{mes_ag_sel}"
+            key_h2_m = f"pot_horas_disp_2_mensual_ag_{mes_ag_sel}"
+            _sincronizar_horas_input(key_h1_m, h_def_1_m)
+            _sincronizar_horas_input(key_h2_m, h_def_2_m)
+
+            if info_pot_m1.get("_error") or info_pot_m2.get("_error"):
+                st.warning(
+                    f"Aviso al calcular horas de potencia desde BD ({mes_ag_sel}): "
+                    f"{info_pot_m1.get('_error') or info_pot_m2.get('_error')}"
+                )
+            elif h_def_1_m <= 0.0 and h_def_2_m <= 0.0:
+                st.caption(
+                    f"ℹ️ Sin horas efectivas registradas en BD para `{mes_ag_sel}` en `{pto_ini_1_m}` / `{pto_ini_2_m}` "
+                    f"(0.0 h detectadas; al generar el PDF se calcula directamente desde la BD)."
+                )
+
             col_pot_m1, col_pot_m2, col_pot_m3, col_pot_m4 = st.columns([1.1, 1.3, 1.2, 1.2])
             with col_pot_m1:
                 mw_base_1_m_ag = st.number_input(
@@ -1672,9 +1711,8 @@ with tab_reportes:
                     f"Horas Disponibles Mes ({int(horas_tot_m_ag)}h totales):",
                     min_value=0.0,
                     max_value=horas_tot_m_ag,
-                    value=h_def_1_m,
                     step=0.5,
-                    key=f"pot_horas_disp_1_mensual_ag_{mes_ag_sel}",
+                    key=key_h1_m,
                     on_change=limpiar_descarga,
                     args=("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre"),
                 )
@@ -1706,9 +1744,8 @@ with tab_reportes:
                     f"Horas Disponibles Mes Cto. 2 ({int(horas_tot_m_ag)}h totales):",
                     min_value=0.0,
                     max_value=horas_tot_m_ag,
-                    value=h_def_2_m,
                     step=0.5,
-                    key=f"pot_horas_disp_2_mensual_ag_{mes_ag_sel}",
+                    key=key_h2_m,
                     on_change=limpiar_descarga,
                     args=("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre"),
                 )
@@ -1748,10 +1785,10 @@ with tab_reportes:
                             ruta_logo="logo_cnd.png",
                             elaborado_por=usuario_actual.get("nombre", ""),
                             mw_base_3183_012=mw_base_1_m_ag,
-                            horas_disp_3183_012=horas_disp_1_m_ag,
+                            horas_disp_3183_012=None,
                             punto_medida_3183_012=pto_medida_1_m_ag,
                             mw_base_3310_006=mw_base_2_m_ag,
-                            horas_disp_3310_006=horas_disp_2_m_ag,
+                            horas_disp_3310_006=None,
                             punto_medida_3310_006=pto_medida_2_m_ag,
                         )
                     finally:
@@ -1893,6 +1930,22 @@ with tab_reportes:
             h_def_1_t = min(float(info_pot_t1.get("horas_efectivas", horas_tot_t_ag)), horas_tot_t_ag)
             h_def_2_t = min(float(info_pot_t2.get("horas_efectivas", horas_tot_t_ag)), horas_tot_t_ag)
 
+            key_h1_t = f"pot_horas_disp_1_todos_ag_{mes_todos_sel}"
+            key_h2_t = f"pot_horas_disp_2_todos_ag_{mes_todos_sel}"
+            _sincronizar_horas_input(key_h1_t, h_def_1_t)
+            _sincronizar_horas_input(key_h2_t, h_def_2_t)
+
+            if info_pot_t1.get("_error") or info_pot_t2.get("_error"):
+                st.warning(
+                    f"Aviso al calcular horas de potencia desde BD ({mes_todos_sel}): "
+                    f"{info_pot_t1.get('_error') or info_pot_t2.get('_error')}"
+                )
+            elif h_def_1_t <= 0.0 and h_def_2_t <= 0.0:
+                st.caption(
+                    f"ℹ️ Sin horas efectivas registradas en BD para `{mes_todos_sel}` en `{pto_ini_1_t}` / `{pto_ini_2_t}` "
+                    f"(0.0 h detectadas; al generar el PDF se calcula directamente desde la BD)."
+                )
+
             col_pot_t1, col_pot_t2, col_pot_t3, col_pot_t4 = st.columns([1.1, 1.3, 1.2, 1.2])
             with col_pot_t1:
                 mw_base_1_t_ag = st.number_input(
@@ -1909,9 +1962,8 @@ with tab_reportes:
                     f"Horas Disponibles Mes ({int(horas_tot_t_ag)}h totales):",
                     min_value=0.0,
                     max_value=horas_tot_t_ag,
-                    value=h_def_1_t,
                     step=0.5,
-                    key=f"pot_horas_disp_1_todos_ag_{mes_todos_sel}",
+                    key=key_h1_t,
                     on_change=limpiar_descarga,
                     args=("pdf_todos_ag_bytes", "pdf_todos_ag_nombre"),
                 )
@@ -1943,9 +1995,8 @@ with tab_reportes:
                     f"Horas Disponibles Mes Cto. 2 ({int(horas_tot_t_ag)}h totales):",
                     min_value=0.0,
                     max_value=horas_tot_t_ag,
-                    value=h_def_2_t,
                     step=0.5,
-                    key=f"pot_horas_disp_2_todos_ag_{mes_todos_sel}",
+                    key=key_h2_t,
                     on_change=limpiar_descarga,
                     args=("pdf_todos_ag_bytes", "pdf_todos_ag_nombre"),
                 )
@@ -1986,10 +2037,10 @@ with tab_reportes:
                             ruta_logo="logo_cnd.png",
                             elaborado_por=usuario_actual.get("nombre", ""),
                             mw_base_3183_012=mw_base_1_t_ag,
-                            horas_disp_3183_012=horas_disp_1_t_ag,
+                            horas_disp_3183_012=None,
                             punto_medida_3183_012=pto_medida_1_t_ag,
                             mw_base_3310_006=mw_base_2_t_ag,
-                            horas_disp_3310_006=horas_disp_2_t_ag,
+                            horas_disp_3310_006=None,
                             punto_medida_3310_006=pto_medida_2_t_ag,
                         )
                     finally:
