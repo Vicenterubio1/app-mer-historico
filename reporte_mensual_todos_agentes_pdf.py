@@ -487,12 +487,28 @@ def generar_pdf_mensual_todos_agentes_cnd(
     idx_ag_pot = next((i for i, a in enumerate(lista_ag) if "3DENEE" in a), 0)
     base_ag_col = 1 + (idx_ag_pot * 8)
 
-    nodos_potencia = [
-        ("Cargo por Potencia 6GPANAM 3_3183_012", mw_base_3183_012, horas_disp_3183_012),
-        ("Cargo por Potencia 6GPANAM 3_3310_006", mw_base_3310_006, horas_disp_3310_006),
+    # Colocar 3_3183_012 en compras oportunidad de 3DENEE y 3_3310_006 en ventas oportunidad de 3DENEE
+    # para que ambos nodos queden visualmente separados en distintas columnas de la tabla
+    slots_potencia = [
+        (
+            "Cargo por Potencia 6GPANAM 3_3183_012",
+            mw_base_3183_012,
+            horas_disp_3183_012,
+            base_ag_col + 2,
+            base_ag_col + 3,
+            base_ag_col + 4,
+        ),
+        (
+            "Cargo por Potencia 6GPANAM 3_3310_006",
+            mw_base_3310_006,
+            horas_disp_3310_006,
+            base_ag_col + 5,
+            base_ag_col + 6,
+            base_ag_col + 7,
+        ),
     ]
 
-    for etiqueta_pot, mw_b, h_d in nodos_potencia:
+    for etiqueta_pot, mw_b, h_d, col_mw, col_pu, col_tot in slots_potencia:
         mw_pagar, valor_unit, total_pot_usd = _calcular_potencia_nodo(
             anio=anio_int,
             mes=mes_int,
@@ -500,9 +516,9 @@ def generar_pdf_mensual_todos_agentes_cnd(
             horas_disponibles=h_d,
         )
         fila_pot = [etiqueta_pot] + [""] * (len(fila_tot) - 1)
-        fila_pot[base_ag_col] = f"{mw_pagar:,.3f}"
-        fila_pot[base_ag_col + 3] = f"{valor_unit:,.2f}"
-        fila_pot[base_ag_col + 4] = f"{total_pot_usd:,.2f}"
+        fila_pot[col_mw] = f"{mw_pagar:,.3f}"
+        fila_pot[col_pu] = f"{valor_unit:,.2f}"
+        fila_pot[col_tot] = f"{total_pot_usd:,.2f}"
         data_tabla.append(fila_pot)
 
     suma_pesos = sum(pesos) or 1.0
