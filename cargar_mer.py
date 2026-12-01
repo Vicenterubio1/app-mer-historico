@@ -14,6 +14,7 @@ from db_mer import (
     es_postgres,
     ESQUEMA_PG,
 )
+from potencia_mer import parsear_y_guardar_reduccion_contratos
 
 MAPA_OSOM_PAIS = {
     "OSO001": "GT",
@@ -509,6 +510,16 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
     if not df_rtr.empty:
         ejecutar_sql(cur, "DELETE FROM fact_flujos_rtr WHERE fecha_operacion = ?", (fecha_op,))
         _insertar_df_en_tabla(cur, "fact_flujos_rtr", df_rtr)
+
+    n_red = parsear_y_guardar_reduccion_contratos(
+        conn=conn,
+        xl_file=xl,
+        fecha_operacion=fecha_op,
+        codigo_osom=osom,
+        pais=pais,
+    )
+    if n_red > 0:
+        print(f"   -> REDUCCION-CONTRATOS: {n_red} registro(s) guardados para {fecha_op} ({osom})")
 
     ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     nombre_osom = MAPA_OSOM_NOMBRE.get(osom, osom)
