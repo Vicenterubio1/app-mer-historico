@@ -25,9 +25,6 @@ from ofertas_mer import (
 from potencia_mer import (
     TARIFA_POTENCIA_6GPANAM,
     asegurar_tablas_potencia,
-    parsear_predespacho_semanal,
-    parsear_disponibilidad_semanal,
-    guardar_potencia_horaria_semana,
     calcular_potencia_mensual_bd,
 )
 from consultar_mer import (
@@ -1244,9 +1241,6 @@ if "uploader_zip_key" not in st.session_state:
 
 if "uploader_ofertas_key" not in st.session_state:
     st.session_state["uploader_ofertas_key"] = 0
-
-if "uploader_potencia_key" not in st.session_state:
-    st.session_state["uploader_potencia_key"] = 0
 
 # ==========================================
 # ENCABEZADO Y BARRA LATERAL
@@ -3118,9 +3112,9 @@ if es_admin and tab_ingesta is not None:
 
         st.divider()
 
-        st.subheader("Cargar Ofertas de Contratos (Nodo y Precio US$/MWh)")
+        st.subheader("Cargar Ofertas de Contratos (Nodo, Disponibilidad y Precio US$/MWh)")
         st.caption(
-            "Sube aquí los archivos semanales de oferta (.xlsx, ej. `PNM02112026S_Prados.xlsx`, `PNM02112026S_Copan.xlsx`) para extraer el nodo y el precio horario (`COSTO VG`)."
+            "Sube aquí los archivos semanales de oferta (.xlsx, ej. `PNM02112026S_Prados.xlsx`, `PNM02112026S_Copan.xlsx`), donde ya viene la disponibilidad junto con el nodo y el precio horario (`COSTO VG`)."
         )
         archivos_ofertas = st.file_uploader(
             "Selecciona o arrastra los archivos de oferta (.xlsx)",
@@ -3145,63 +3139,6 @@ if es_admin and tab_ingesta is not None:
                 st.success(
                     f"✅ Ofertas guardadas: {res_of['filas_cargadas']} registros horarios | "
                     f"Nodos: {', '.join(res_of['nodos'])}"
-                )
-                st.rerun()
-
-        st.divider()
-
-        st.subheader("Cargar Disponibilidad y Predespacho Semanal (Potencia 6GPANAM)")
-        st.caption(
-            "Sube el Predespacho Semanal (`Predes. Semanal`) y los archivos semanales de Disponibilidad (`FORMATO SEMANAL`) de Prados (`3_3310_006`) y Copán (`3_3183_012`) para calcular automáticamente el cargo por potencia mensual en BD."
-        )
-        hoy_pot = datetime.now(ZONA_HN).date()
-        lunes_pot_def = hoy_pot - timedelta(days=hoy_pot.weekday())
-        col_pot_up1, col_pot_up2, col_pot_up3 = st.columns([1.0, 1.3, 1.3])
-        with col_pot_up1:
-            fecha_lunes_pot = st.date_input(
-                "Lunes de inicio de la semana:",
-                value=lunes_pot_def,
-                key="pot_fecha_lunes_ingesta",
-            )
-            arch_pred_sem = st.file_uploader(
-                "Predespacho Semanal (.xlsx):",
-                type=["xlsx", "xls"],
-                key=f"uploader_pred_pot_{st.session_state['uploader_potencia_key']}",
-            )
-        with col_pot_up2:
-            arch_disp_prados_sem = st.file_uploader(
-                "Disponibilidad Prados / 3_3310_006 (.xlsx):",
-                type=["xlsx", "xls"],
-                key=f"uploader_disp_prados_pot_{st.session_state['uploader_potencia_key']}",
-            )
-        with col_pot_up3:
-            arch_disp_copan_sem = st.file_uploader(
-                "Disponibilidad Copán / 3_3183_012 (.xlsx):",
-                type=["xlsx", "xls"],
-                key=f"uploader_disp_copan_pot_{st.session_state['uploader_potencia_key']}",
-            )
-
-        if st.button("⚡ Guardar Potencia Semanal en Base de Datos", type="primary", key="btn_procesar_potencia_mer"):
-            if arch_pred_sem is None:
-                st.warning("Selecciona el archivo de Predespacho Semanal antes de guardar.")
-            else:
-                c_pot = obtener_conexion()
-                try:
-                    try:
-                        c_pot.rollback()
-                    except Exception:
-                        pass
-                    asegurar_esquema(c_pot)
-                    df_pred_s = parsear_predespacho_semanal(arch_pred_sem, fecha_lunes_pot.strftime("%Y-%m-%d"))
-                    df_dp_s = parsear_disponibilidad_semanal(arch_disp_prados_sem) if arch_disp_prados_sem is not None else None
-                    df_dc_s = parsear_disponibilidad_semanal(arch_disp_copan_sem) if arch_disp_copan_sem is not None else None
-                    guardar_potencia_horaria_semana(c_pot, df_pred_s, df_dp_s, df_dc_s)
-                finally:
-                    c_pot.close()
-                st.cache_data.clear()
-                st.session_state["uploader_potencia_key"] += 1
-                st.success(
-                    f"✅ Semana del {fecha_lunes_pot.strftime('%Y-%m-%d')} guardada en BD ({len(df_pred_s)} horas por nodo)."
                 )
                 st.rerun()
 
