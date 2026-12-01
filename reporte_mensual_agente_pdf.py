@@ -532,6 +532,16 @@ def construir_datos_mensuales_agente(conn, anio, mes, codigo_agente):
     }
 
 
+def _buscar_indice_contrato_nodo(compras_cont, cod_nodo, aliases=()):
+    pistas = [cod_nodo.upper()] + [a.upper() for a in aliases if a]
+    for i, c_item in enumerate(compras_cont):
+        pto = str(c_item.get("punto", "")).upper()
+        nd = str(c_item.get("nodo_oferta", "")).upper()
+        if any(p in pto or p in nd for p in pistas):
+            return i
+    return None
+
+
 def generar_pdf_mensual_agente_cnd(
     conn,
     anio,
@@ -799,11 +809,12 @@ def generar_pdf_mensual_agente_cnd(
 
     # Filas separadas de Cargo por Potencia para 6GPANAM 3_3183_012 y 6GPANAM 3_3310_006
     nodos_potencia = [
-        ("Cargo por Potencia 6GPANAM 3_3183_012", mw_base_3183_012, horas_disp_3183_012, "3_3183_012"),
-        ("Cargo por Potencia 6GPANAM 3_3310_006", mw_base_3310_006, horas_disp_3310_006, "3_3310_006"),
+        ("Cargo por Potencia 6GPANAM 3_3183_012", mw_base_3183_012, horas_disp_3183_012, "3_3183_012", ("COPAN",)),
+        ("Cargo por Potencia 6GPANAM 3_3310_006", mw_base_3310_006, horas_disp_3310_006, "3_3310_006", ("PRADOS",)),
     ]
 
-    for idx_n, (etiqueta_pot, mw_b, h_d, cod_nodo) in enumerate(nodos_potencia):
+    indices_usados = set()
+    for idx_n, (etiqueta_pot, mw_b, h_d, cod_nodo, aliases) in enumerate(nodos_potencia):
         mw_pagar, valor_unit, total_pot_usd = _calcular_potencia_nodo(
             anio=anio,
             mes=mes,
@@ -812,19 +823,13 @@ def generar_pdf_mensual_agente_cnd(
         )
         fila_pot = [etiqueta_pot] + [""] * (len(fila_tot) - 1)
 
-        idx_match = next(
-            (
-                i
-                for i, c_item in enumerate(compras_cont)
-                if cod_nodo in str(c_item.get("punto", "")).upper()
-                or cod_nodo in str(c_item.get("nodo_oferta", "")).upper()
-            ),
-            None,
-        )
+        idx_match = _buscar_indice_contrato_nodo(compras_cont, cod_nodo, aliases=aliases)
         if idx_match is None and n_comp > 0:
-            idx_match = min(idx_n, n_comp - 1)
+            disponibles = [i for i in range(n_comp) if i not in indices_usados]
+            idx_match = disponibles[0] if disponibles else min(idx_n, n_comp - 1)
 
         if idx_match is not None:
+            indices_usados.add(idx_match)
             base_col = 1 + (idx_match * 3)
             fila_pot[base_col] = f"{mw_pagar:,.3f}"
             fila_pot[base_col + 1] = f"{valor_unit:,.2f}"
