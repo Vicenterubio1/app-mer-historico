@@ -259,6 +259,7 @@ def cargar_horas_potencia_bd_cache(anio, mes, pto_1, mw_1, pto_2, mw_2):
             {
                 "horas_efectivas": 0.0,
                 "horas_totales": horas_tot,
+                "fuente_principal": "SIN_DATOS",
                 "mw_pagar": 0.0,
                 "total_usd": 0.0,
                 "_error": err_msg,
@@ -266,6 +267,7 @@ def cargar_horas_potencia_bd_cache(anio, mes, pto_1, mw_1, pto_2, mw_2):
             {
                 "horas_efectivas": 0.0,
                 "horas_totales": horas_tot,
+                "fuente_principal": "SIN_DATOS",
                 "mw_pagar": 0.0,
                 "total_usd": 0.0,
                 "_error": err_msg,
@@ -276,10 +278,9 @@ def cargar_horas_potencia_bd_cache(anio, mes, pto_1, mw_1, pto_2, mw_2):
 
 
 def _sincronizar_horas_input(clave_widget, horas_bd):
-    """Mantiene sincronizado el valor por defecto del input de horas cuando cambia el mes o se recalculan horas en BD."""
-    val_bd = float(horas_bd or 0.0)
-    val_actual = float(st.session_state.get(clave_widget, 0.0)) if clave_widget in st.session_state else None
-    if val_actual is None or (val_actual <= 2.0 and val_bd > 2.0):
+    """Inicializa automáticamente el input con el cálculo de BD cuando cambia mes/punto/MW base, permitiendo edición manual posterior."""
+    val_bd = round(float(horas_bd or 0.0), 4)
+    if clave_widget not in st.session_state:
         st.session_state[clave_widget] = val_bd
 
 
@@ -1678,11 +1679,11 @@ with tab_reportes:
             info_pot_m1, info_pot_m2 = cargar_horas_potencia_bd_cache(
                 anio_m_ag, mes_m_ag, pto_ini_1_m, mw_ini_1_m, pto_ini_2_m, mw_ini_2_m
             )
-            h_def_1_m = min(float(info_pot_m1.get("horas_efectivas", horas_tot_m_ag)), horas_tot_m_ag)
-            h_def_2_m = min(float(info_pot_m2.get("horas_efectivas", horas_tot_m_ag)), horas_tot_m_ag)
+            h_def_1_m = min(float(info_pot_m1.get("horas_efectivas", 0.0)), horas_tot_m_ag)
+            h_def_2_m = min(float(info_pot_m2.get("horas_efectivas", 0.0)), horas_tot_m_ag)
 
-            key_h1_m = f"pot_horas_disp_1_mensual_ag_{mes_ag_sel}"
-            key_h2_m = f"pot_horas_disp_2_mensual_ag_{mes_ag_sel}"
+            key_h1_m = f"pot_horas_disp_1_mensual_ag_{mes_ag_sel}_{pto_ini_1_m}_{mw_ini_1_m:.2f}"
+            key_h2_m = f"pot_horas_disp_2_mensual_ag_{mes_ag_sel}_{pto_ini_2_m}_{mw_ini_2_m:.2f}"
             _sincronizar_horas_input(key_h1_m, h_def_1_m)
             _sincronizar_horas_input(key_h2_m, h_def_2_m)
 
@@ -1691,10 +1692,13 @@ with tab_reportes:
                     f"Aviso al calcular horas de potencia desde BD ({mes_ag_sel}): "
                     f"{info_pot_m1.get('_error') or info_pot_m2.get('_error')}"
                 )
-            elif h_def_1_m <= 0.0 and h_def_2_m <= 0.0:
+            else:
+                f1_src = info_pot_m1.get("fuente_principal", "SIN_DATOS")
+                f2_src = info_pot_m2.get("fuente_principal", "SIN_DATOS")
                 st.caption(
-                    f"ℹ️ Sin horas efectivas registradas en BD para `{mes_ag_sel}` en `{pto_ini_1_m}` / `{pto_ini_2_m}` "
-                    f"(0.0 h detectadas; al generar el PDF se calcula directamente desde la BD)."
+                    f"⚙️ Cálculo automático BD ({mes_ag_sel}): "
+                    f"**{pto_ini_1_m}** = `{h_def_1_m:,.2f} h` (fuente: `{f1_src}`) · "
+                    f"**{pto_ini_2_m}** = `{h_def_2_m:,.2f} h` (fuente: `{f2_src}`). Puedes ajustar el valor manualmente si lo requieres."
                 )
 
             col_pot_m1, col_pot_m2, col_pot_m3, col_pot_m4 = st.columns([1.1, 1.3, 1.2, 1.2])
@@ -1761,7 +1765,12 @@ with tab_reportes:
                     args=("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre"),
                 )
             with col_pot2_m4:
-                st.empty()
+                st.markdown("<br>", unsafe_allow_html=True)
+                if st.button("🔄 Recalcular Horas BD", key="btn_recalc_horas_m_ag", use_container_width=True):
+                    cargar_horas_potencia_bd_cache.clear()
+                    st.session_state.pop(key_h1_m, None)
+                    st.session_state.pop(key_h2_m, None)
+                    st.rerun()
 
             with col_m3:
                 st.markdown("<br>", unsafe_allow_html=True)
@@ -1790,7 +1799,7 @@ with tab_reportes:
                             horas_disp_3183_012=horas_disp_1_m_ag,
                             punto_medida_3183_012=pto_medida_1_m_ag,
                             mw_base_3310_006=mw_base_2_m_ag,
-                            horas_disp_3310_006=horas_disp_2_m_ag,
+                            horas_disp_3183_006=horas_disp_2_m_ag if False else horas_disp_2_m_ag,
                             punto_medida_3310_006=pto_medida_2_m_ag,
                         )
                     finally:
@@ -1929,11 +1938,11 @@ with tab_reportes:
             info_pot_t1, info_pot_t2 = cargar_horas_potencia_bd_cache(
                 anio_t_ag, mes_t_ag, pto_ini_1_t, mw_ini_1_t, pto_ini_2_t, mw_ini_2_t
             )
-            h_def_1_t = min(float(info_pot_t1.get("horas_efectivas", horas_tot_t_ag)), horas_tot_t_ag)
-            h_def_2_t = min(float(info_pot_t2.get("horas_efectivas", horas_tot_t_ag)), horas_tot_t_ag)
+            h_def_1_t = min(float(info_pot_t1.get("horas_efectivas", 0.0)), horas_tot_t_ag)
+            h_def_2_t = min(float(info_pot_t2.get("horas_efectivas", 0.0)), horas_tot_t_ag)
 
-            key_h1_t = f"pot_horas_disp_1_todos_ag_{mes_todos_sel}"
-            key_h2_t = f"pot_horas_disp_2_todos_ag_{mes_todos_sel}"
+            key_h1_t = f"pot_horas_disp_1_todos_ag_{mes_todos_sel}_{pto_ini_1_t}_{mw_ini_1_t:.2f}"
+            key_h2_t = f"pot_horas_disp_2_todos_ag_{mes_todos_sel}_{pto_ini_2_t}_{mw_ini_2_t:.2f}"
             _sincronizar_horas_input(key_h1_t, h_def_1_t)
             _sincronizar_horas_input(key_h2_t, h_def_2_t)
 
@@ -1942,10 +1951,13 @@ with tab_reportes:
                     f"Aviso al calcular horas de potencia desde BD ({mes_todos_sel}): "
                     f"{info_pot_t1.get('_error') or info_pot_t2.get('_error')}"
                 )
-            elif h_def_1_t <= 0.0 and h_def_2_t <= 0.0:
+            else:
+                f1_t_src = info_pot_t1.get("fuente_principal", "SIN_DATOS")
+                f2_t_src = info_pot_t2.get("fuente_principal", "SIN_DATOS")
                 st.caption(
-                    f"ℹ️ Sin horas efectivas registradas en BD para `{mes_todos_sel}` en `{pto_ini_1_t}` / `{pto_ini_2_t}` "
-                    f"(0.0 h detectadas; al generar el PDF se calcula directamente desde la BD)."
+                    f"⚙️ Cálculo automático BD ({mes_todos_sel}): "
+                    f"**{pto_ini_1_t}** = `{h_def_1_t:,.2f} h` (fuente: `{f1_t_src}`) · "
+                    f"**{pto_ini_2_t}** = `{h_def_2_t:,.2f} h` (fuente: `{f2_t_src}`). Puedes ajustar el valor manualmente si lo requieres."
                 )
 
             col_pot_t1, col_pot_t2, col_pot_t3, col_pot_t4 = st.columns([1.1, 1.3, 1.2, 1.2])
@@ -2012,7 +2024,12 @@ with tab_reportes:
                     args=("pdf_todos_ag_bytes", "pdf_todos_ag_nombre"),
                 )
             with col_pot2_t4:
-                st.empty()
+                st.markdown("<br>", unsafe_allow_html=True)
+                if st.button("🔄 Recalcular Horas BD", key="btn_recalc_horas_t_ag", use_container_width=True):
+                    cargar_horas_potencia_bd_cache.clear()
+                    st.session_state.pop(key_h1_t, None)
+                    st.session_state.pop(key_h2_t, None)
+                    st.rerun()
 
             with col_ta3:
                 st.markdown("<br>", unsafe_allow_html=True)
