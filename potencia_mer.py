@@ -110,18 +110,11 @@ def _fh_clave(val):
     return s[:19]
 
 
-def _extraer_hora_de_fh(val):
-    s = _fh_clave(val)
-    if len(s) >= 19:
-        return s[11:19]
-    return ""
-
-
 def parsear_y_guardar_reduccion_contratos(conn, xl_file, fecha_operacion, codigo_osom, pais):
     """
     Lee la hoja 'REDUCCION-CONTRATOS' de un archivo PUB004-*.xlsx y guarda:
-      - mw_programados = MW Energía Requerida Inicial
-      - mw_reducidos   = MW Energía Requerida Final (cuando existe; si no, reducción)
+    - mw_programados = MW Energía Requerida Inicial
+    - mw_reducidos   = MW Energía Requerida Final (cuando existe; si no, reducción)
     """
     asegurar_tablas_potencia(conn)
     hoja_red = None
@@ -290,11 +283,11 @@ def sincronizar_reducciones_desde_zip_o_carpeta(conn, origen_path):
 def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=None):
     """
     Calcula las horas efectivas y los MW a pagar sobre la potencia base (`mw_base`, p.ej. 30 MW o 20 MW):
-      1. Revisa `fact_reduccion_contratos` (`mw_programados` = MW Energía Requerida Inicial,
-         `mw_reducidos` = MW Energía Requerida Final) para aplicar penalización proporcional en esas horas.
-      2. En las horas sin reducción, revisa `fact_contratos_tcp` comparando `mw_requerida`
-         (`MW Energía Requerida`) contra `mw_predespachados` (`MW Predespachados`) para obtener la proporción.
-      3. Calcula `mw_pagar = mw_base * (horas_efectivas / horas_totales)` y `total_usd = mw_pagar * 8780`.
+    1. Revisa `fact_reduccion_contratos` (`mw_programados` = MW Energía Requerida Inicial,
+       `mw_reducidos` = MW Energía Requerida Final) para aplicar penalización proporcional en esas horas.
+    2. En las horas sin reducción, revisa `fact_contratos_tcp` (retiros 'r') comparando `mw_requerida`
+       contra `mw_predespachados` para obtener la proporción cuando aplique.
+    3. Calcula `mw_pagar = mw_base * (horas_efectivas / horas_totales)` y `total_usd = mw_pagar * 8780`.
     """
     asegurar_tablas_potencia(conn)
     pto = _limpiar_str(punto_medida).upper()
@@ -356,7 +349,7 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                 fin_h = float(pd.to_numeric(r.get("mw_fin"), errors="coerce") or 0.0)
                 mapa_red[fh] = {"mw_ini": ini_h, "mw_fin": fin_h}
 
-    # 2. Registros de TCP (MW Energía Requerida vs MW Predespachados)
+    # 2. Registros de TCP (MW Energía Requerida vs MW Predespachados para retiros 'r')
     df_tcp = _safe_df(
         """
         SELECT fecha_hora,
@@ -364,7 +357,8 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                SUM(ABS(COALESCE(mw_declarada, 0))) AS mw_decl,
                SUM(ABS(COALESCE(mw_predespachados, 0))) AS mw_pred
           FROM fact_contratos_tcp
-         WHERE SUBSTR(TRIM(CAST(fecha_hora AS TEXT)), 1, 10) BETWEEN ? AND ?
+         WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) BETWEEN ? AND ?
+           AND LOWER(TRIM(COALESCE(tipo_transaccion, ''))) = 'r'
            AND UPPER(TRIM(COALESCE(agente_contraparte, ''))) = '6GPANAM'
            AND (
                UPPER(TRIM(COALESCE(punto_medida, ''))) = ?
@@ -432,20 +426,14 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                 mw_req_h = mapa_tcp[fh]["mw_req"] if tiene_tcp else 0.0
                 mw_pred_h = mapa_tcp[fh]["mw_pred"] if tiene_tcp else 0.0
 
-                if tiene_red:
-                    if mw_ini_h > 1e-9:
-                        factor = max(0.0, min(1.0, mw_fin_h / mw_ini_h))
-                    else:
-                        factor = 0.0 if mw_fin_h <= 1e-9 else 1.0
+                if tiene_red and mw_ini_h > 1e-9:
+                    factor = max(0.0, min(1.0, mw_fin_h / mw_ini_h))
                     if factor < 1.0 - 1e-9:
                         horas_con_reduccion += 1
                         mwh_reducidos_mes += max(0.0, mw_ini_h - mw_fin_h)
                     fuente = "REDUCCION-CONTRATOS"
-                elif tiene_tcp:
-                    if mw_req_h > 1e-9:
-                        factor = max(0.0, min(1.0, mw_pred_h / mw_req_h))
-                    else:
-                        factor = 1.0
+                elif tiene_tcp and mw_req_h > 1e-9:
+                    factor = max(0.0, min(1.0, mw_pred_h / mw_req_h))
                     fuente = "TCP"
                 elif fh in mapa_of and mw_base > 0:
                     factor = max(0.0, min(1.0, float(mapa_of[fh]) / mw_base))
