@@ -1,7 +1,7 @@
 import os
 import re
 import unicodedata
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 import pandas as pd
 
 from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres
@@ -11,6 +11,11 @@ ALIAS_NODOS_OFERTA = {
     "PRADOS": ["PRADOS", "LOS PRADOS", "3_3310_006", "3310_006", "3310"],
     "3_3183_012": ["COPAN", "3_3183_012", "3_3183_006", "3183_012", "3183_006", "3183"],
     "3_3310_006": ["PRADOS", "LOS PRADOS", "3_3310_006", "3310_006", "3310"],
+}
+
+MAPA_NODO_A_PUNTOS = {
+    "COPAN": ["3_3183_012", "3_3183_006"],
+    "PRADOS": ["3_3310_006"],
 }
 
 
@@ -29,6 +34,10 @@ def _canonizar_nodo(texto):
     if "PRADOS" in s or "3310" in s:
         return "PRADOS"
     return s
+
+
+def canonizar_nodo_oferta(texto):
+    return _canonizar_nodo(texto)
 
 
 def expandir_alias_nodo(nodo, nodos_disponibles=None):
@@ -84,10 +93,14 @@ def _limpiar_str(val):
 def _normalizar_fecha_oferta(val):
     if val is None or pd.isna(val):
         return None
-    if isinstance(val, datetime):
+    if isinstance(val, (datetime, pd.Timestamp)):
         return val.strftime("%Y-%m-%d")
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if 20000 < float(val) < 60000:
+            base = datetime(1899, 12, 30) + timedelta(days=float(val))
+            return base.strftime("%Y-%m-%d")
 
-    s = _sin_tildes(_limpiar_str(val)).lower()
+    s = _sin_tildes(_limpiar_str(val)).lower().replace(".", "")
     if not s:
         return None
 
@@ -100,7 +113,7 @@ def _normalizar_fecha_oferta(val):
         "jun": "06", "junio": "06",
         "jul": "07", "julio": "07",
         "ago": "08", "agosto": "08",
-        "sep": "09", "sept": "09", "septiembre": "09",
+        "sep": "09", "sept": "09", "set": "09", "septiembre": "09",
         "oct": "10", "octubre": "10",
         "nov": "11", "noviembre": "11",
         "dic": "12", "diciembre": "12",
@@ -129,8 +142,12 @@ def _normalizar_fecha_oferta(val):
 def _normalizar_hora_oferta(val):
     if val is None or pd.isna(val):
         return None
-    if isinstance(val, (datetime, time)):
+    if isinstance(val, (datetime, time, pd.Timestamp)):
         return f"{val.hour:02d}:00:00"
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if 0.0 <= float(val) < 1.0:
+            h = int(round(float(val) * 24)) % 24
+            return f"{h:02d}:00:00"
     s = _limpiar_str(val)
     if not s:
         return None
@@ -166,7 +183,7 @@ def _detectar_nodo_archivo(nombre_archivo, df_raw):
 
 
 def cargar_ofertas_excel(conn, archivos_subidos):
-    """Lee archivos Excel de ofertas semanales/mensuales (FECHA, HORA, UNIDAD, COSTO VG [$/MWh], POTENCIA (MW))."""
+    """Lee archivos Excel de ofertas (FECHA, HORA, UNIDAD, COSTO VG [$/MWh], POTENCIA (MW))."""
     asegurar_tabla_ofertas(conn)
     cur = conn.cursor()
     filas_cargadas = 0
@@ -216,7 +233,6 @@ def cargar_ofertas_excel(conn, archivos_subidos):
                 None,
             )
 
-            # Respaldo posicional (Col B=Fecha, Col C=Hora, Col D=Unidad, Col E=Costo VG, Col F=Potencia MW)
             if col_pot is None and len(df.columns) >= 6:
                 col_pot = df.columns[5]
 
@@ -307,3 +323,28 @@ def obtener_mapa_precios_ofertas(conn, fecha_inicio=None, fecha_fin=None):
 
     por_h = {k: sum(v) / len(v) for k, v in por_h_acum.items() if v}
     return por_fh, por_h
+
+
+def obtener_disponibilidad_ofertas(conn, fecha_inicio=None, fecha_fin=None):
+    """Devuelve {(nodo_canonico, fecha_operacion, hora): disponibilidad_mw}."""
+    asegurar_tabla_ofertas(conn)
+    tbl = "mer.dim_precios_ofertas_horarios" if es_postgres(conn) else "dim_precios_ofertas_horarios"
+    sql = f"SELECT nodo, fecha_operacion, hora, disponibilidad_mw FROM {tbl}"
+    params = []
+    if fecha_inicio and fecha_fin:
+        sql += " WHERE fecha_operacion BETWEEN ? AND ?"
+        params = [str(fecha_inicio)[:10], str(fecha_fin)[:10]]
+
+    df = ejecutar_consulta_df(sql, conn, params=params)
+    disp_map = {}
+    if df.empty:
+        return disp_map
+
+    for _, r in df.iterrows():
+        nd = _canonizar_nodo(r.get("nodo"))
+        f_op = str(r.get("fecha_operacion") or "")[:10]
+        h_op = str(r.get("hora") or "")[:8]
+        mw = pd.to_numeric(r.get("disponibilidad_mw"), errors="coerce")
+        if nd and f_op and h_op and pd.notna(mw):
+            disp_map[(nd, f_op, h_op)] = float(mw)
+    return disp_map
