@@ -3,7 +3,7 @@ import os
 import re
 import unicodedata
 import zipfile
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 import pandas as pd
 
 from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres
@@ -356,10 +356,13 @@ def sincronizar_reducciones_desde_zip_o_carpeta(conn, origen_path):
 
 def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=None):
     """
-    Calcula el cargo mensual por potencia desde BD considerando:
-    1. Disponibilidad horaria en dim_precios_ofertas_horarios (si existe en el mes).
-    2. Reducciones de contrato en fact_reduccion_contratos (mw_programados - mw_reducidos),
-       aplicándose también cuando hay disponibilidad por oferta.
+    Calcula el cargo mensual por potencia evaluando hora por hora del mes:
+    1. Si existen ofertas horarias en dim_precios_ofertas_horarios, toma esa disponibilidad;
+       en horas no cubiertas por oferta cuando sí hay ofertas en el mes, asume 0 MW;
+       si no hay ninguna oferta en el mes, parte de mw_base.
+    2. Sobre cada hora con disponibilidad > 0, aplica la reducción efectiva de
+       fact_reduccion_contratos (mw_programados - mw_reducidos), evitando descontar
+       dos veces horas que ya estaban en 0 MW por indisponibilidad de oferta.
     """
     asegurar_tablas_potencia(conn)
     pto = _limpiar_str(punto_medida).upper()
@@ -402,10 +405,9 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
         candidatos_norm |= _variantes_compactas(c)
     candidatos_norm |= _variantes_compactas(pto)
 
-    # 1. Reducciones de contrato del mes para el punto de medida
+    # 1. Reducciones de contrato por fecha_hora
     tbl_red = _tabla_reduccion_ref(conn)
-    mwh_reducidos_mes = 0.0
-    horas_con_reduccion = 0
+    red_por_fh = {}
     df_red = _safe_df(
         f"""
         SELECT fecha_operacion,
@@ -418,7 +420,6 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
         [],
     )
     if not df_red.empty:
-        red_por_fh = {}
         for _, r in df_red.iterrows():
             f_op = _normalizar_fecha_iso(r.get("fecha_operacion")) or _fh_clave(r.get("fecha_hora"))[:10]
             if not f_op or not f_op.startswith(prefijo_mes):
@@ -435,9 +436,6 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
             if recorte > 1e-9:
                 fh_k = _fh_clave(r.get("fecha_hora")) or f"{f_op} 00:00:00"
                 red_por_fh[fh_k] = red_por_fh.get(fh_k, 0.0) + recorte
-
-        mwh_reducidos_mes = sum(red_por_fh.values())
-        horas_con_reduccion = len(red_por_fh)
 
     # 2. Disponibilidad horaria desde ofertas en BD
     mapa_of = {}
@@ -468,20 +466,41 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                 fh_of = f"{f_op} {h_op}"
                 mapa_of[fh_of] = max(mapa_of.get(fh_of, 0.0), max(0.0, float(disp)))
 
-    suma_col_f = sum(mapa_of.values()) if mapa_of else 0.0
+    # 3. Evaluación hora por hora del mes completo
+    tiene_ofertas_mes = len(mapa_of) > 0
+    suma_col_f = sum(mapa_of.values()) if tiene_ofertas_mes else 0.0
     horas_con_datos = len(mapa_of)
 
-    if potencia_base_mwh > 0:
-        if mapa_of:
-            mwh_netos = max(0.0, suma_col_f - mwh_reducidos_mes)
-            fuente_principal = "OFERTA+REDUCCION" if mwh_reducidos_mes > 0 else "OFERTA"
-        else:
-            mwh_netos = max(0.0, potencia_base_mwh - mwh_reducidos_mes)
-            fuente_principal = "BASE+REDUCCION" if mwh_reducidos_mes > 0 else "BASE"
+    mwh_netos = 0.0
+    mwh_reducidos_aplicados = 0.0
+    horas_con_reduccion = 0
 
+    dt_ini = datetime(anio_int, mes_int, 1, 0, 0, 0)
+    total_horas_int = int(horas_totales)
+    for idx_h in range(total_horas_int):
+        fh_actual = (dt_ini + timedelta(hours=idx_h)).strftime("%Y-%m-%d %H:00:00")
+        if tiene_ofertas_mes:
+            disp_h = float(mapa_of.get(fh_actual, 0.0))
+        else:
+            disp_h = mw_base
+
+        recorte_h = float(red_por_fh.get(fh_actual, 0.0))
+        if disp_h > 1e-9 and recorte_h > 1e-9:
+            descuento_real = min(disp_h, recorte_h)
+            disp_h = max(0.0, disp_h - descuento_real)
+            mwh_reducidos_aplicados += descuento_real
+            horas_con_reduccion += 1
+
+        mwh_netos += disp_h
+
+    if potencia_base_mwh > 0:
         fraccion = mwh_netos / potencia_base_mwh
         mw_pagar = fraccion * mw_base
         horas_efectivas = fraccion * horas_totales
+        if tiene_ofertas_mes:
+            fuente_principal = "OFERTA+REDUCCION" if mwh_reducidos_aplicados > 0 else "OFERTA"
+        else:
+            fuente_principal = "BASE+REDUCCION" if mwh_reducidos_aplicados > 0 else "BASE"
     else:
         mw_pagar = 0.0
         horas_efectivas = 0.0
@@ -498,7 +517,7 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
         "horas_totales": horas_totales,
         "horas_con_datos": horas_con_datos,
         "horas_con_reduccion": horas_con_reduccion,
-        "mwh_reducidos_mes": round(mwh_reducidos_mes, 3),
+        "mwh_reducidos_mes": round(mwh_reducidos_aplicados, 3),
         "fuente_principal": fuente_principal,
         "mw_pagar": round(mw_pagar, 4),
         "tarifa_usd_mw": TARIFA_POTENCIA_6GPANAM,
