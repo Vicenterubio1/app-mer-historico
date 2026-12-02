@@ -27,7 +27,6 @@ def _tabla_ofertas_ref(conn):
 
 
 def asegurar_tablas_potencia(conn):
-    """Garantiza las tablas para el cálculo de cargo por potencia desde Ofertas, REDUCCION-CONTRATOS y TCP."""
     cur = conn.cursor()
     ejecutar_sql(
         cur,
@@ -88,12 +87,35 @@ def _limpiar_str(val):
 def _normalizar_fecha_iso(val):
     if val is None or pd.isna(val):
         return ""
-    if isinstance(val, datetime):
+    if isinstance(val, (datetime, pd.Timestamp)):
         return val.strftime("%Y-%m-%d")
-    s = _limpiar_str(val)
+    s = _sin_tildes(_limpiar_str(val)).lower().replace(".", "")
     if not s:
         return ""
-    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d-%b-%y", "%d-%b-%Y", "%Y/%m/%d", "%Y-%m-%d %H:%M:%S"):
+    meses_es = {
+        "ene": "01", "enero": "01",
+        "feb": "02", "febrero": "02",
+        "mar": "03", "marzo": "03",
+        "abr": "04", "abril": "04",
+        "may": "05", "mayo": "05",
+        "jun": "06", "junio": "06",
+        "jul": "07", "julio": "07",
+        "ago": "08", "agosto": "08",
+        "sep": "09", "sept": "09", "set": "09", "septiembre": "09",
+        "oct": "10", "octubre": "10",
+        "nov": "11", "noviembre": "11",
+        "dic": "12", "diciembre": "12",
+    }
+    m_es = re.match(r"^(\d{1,2})[-/\s]+([a-z]+)[-/\s]+(\d{2,4})$", s)
+    if m_es and m_es.group(2) in meses_es:
+        d = int(m_es.group(1))
+        m_num = meses_es[m_es.group(2)]
+        y = int(m_es.group(3))
+        if y < 100:
+            y += 2000
+        return f"{y:04d}-{m_num}-{d:02d}"
+
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%Y-%m-%d %H:%M:%S"):
         try:
             return datetime.strptime(s[:19], fmt).strftime("%Y-%m-%d")
         except ValueError:
@@ -107,7 +129,7 @@ def _normalizar_fecha_iso(val):
 def _normalizar_periodo_a_hora(val):
     if val is None or pd.isna(val):
         return None
-    if isinstance(val, (datetime, time)):
+    if isinstance(val, (datetime, time, pd.Timestamp)):
         return f"{val.hour:02d}:00:00"
     s = _limpiar_str(val)
     if not s:
@@ -122,9 +144,9 @@ def _normalizar_periodo_a_hora(val):
     if not m:
         return None
     p = int(m.group(1))
-    if 1 <= p <= 24:
-        return f"{p - 1:02d}:00:00"
-    if p == 0:
+    if 0 <= p <= 23:
+        return f"{p:02d}:00:00"
+    if p == 24:
         return "00:00:00"
     return None
 
@@ -139,7 +161,6 @@ def _fh_clave(val):
 
 
 def parsear_y_guardar_reduccion_contratos(conn, xl_file, fecha_operacion, codigo_osom, pais):
-    """Lee la hoja 'REDUCCION-CONTRATOS' de un archivo PUB004-*.xlsx."""
     asegurar_tablas_potencia(conn)
     hoja_red = None
     for nombre in xl_file.sheet_names:
@@ -270,7 +291,6 @@ def parsear_y_guardar_reduccion_contratos(conn, xl_file, fecha_operacion, codigo
 
 
 def sincronizar_reducciones_desde_zip_o_carpeta(conn, origen_path):
-    """Puebla `fact_reduccion_contratos` desde un .zip o carpeta de PUB004-*.xlsx."""
     asegurar_tablas_potencia(conn)
     total = 0
     if os.path.isfile(origen_path) and origen_path.lower().endswith(".zip"):
@@ -303,10 +323,11 @@ def sincronizar_reducciones_desde_zip_o_carpeta(conn, origen_path):
 
 def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=None):
     """
-    Calcula las horas disponibles equivalentes del mes sumando la disponibilidad horaria
-    (columna F 'POTENCIA (MW)' en Ofertas de Contratos) dividida entre el MW Base del contrato:
-        horas_efectivas = sum(disponibilidad_mw_mes) / mw_base
-    Con respaldo automático de REDUCCION-CONTRATOS y TCP si no hay oferta cargada para esa hora.
+    Suma toda la columna F ('POTENCIA (MW)' -> disponibilidad_mw) del mes en Ofertas de Contratos:
+        suma_col_f = sum(disponibilidad_mw en el mes)
+        potencia_base_mwh = mw_base * horas_totales_mes
+        mw_pagar = (suma_col_f / potencia_base_mwh) * mw_base
+        total_usd = mw_pagar * TARIFA_POTENCIA_6GPANAM
     """
     asegurar_tablas_potencia(conn)
     pto = _limpiar_str(punto_medida).upper()
@@ -320,10 +341,9 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
     anio_int = int(anio)
     mes_int = int(mes)
     ultimo_dia = calendar.monthrange(anio_int, mes_int)[1]
-    f_ini = f"{anio_int:04d}-{mes_int:02d}-01"
-    f_fin = f"{anio_int:04d}-{mes_int:02d}-{ultimo_dia:02d}"
     prefijo_mes = f"{anio_int:04d}-{mes_int:02d}"
     horas_totales = float(ultimo_dia * 24)
+    potencia_base_mwh = mw_base * horas_totales
 
     def _safe_rollback():
         try:
@@ -339,7 +359,6 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
             _safe_rollback()
             return pd.DataFrame()
 
-    # 1. Ofertas de Contratos (Columna F 'POTENCIA (MW)' -> disponibilidad_mw)
     nodo_base = MAPA_PTO_NODO_OFERTA.get(pto, _canonizar_nodo(pto))
     nodos_disp_bd = listar_nodos_ofertas_disponibles(conn)
     candidatos_nodo = expandir_alias_nodo(nodo_base, nodos_disponibles=nodos_disp_bd) or ([nodo_base] if nodo_base else [])
@@ -374,183 +393,31 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                 fh_of = f"{f_op} {h_op}"
                 mapa_of[fh_of] = max(mapa_of.get(fh_of, 0.0), max(0.0, float(disp)))
 
-    # 2. Respaldo REDUCCION-CONTRATOS
-    like_pto = f"%{pto}%" if pto else "%"
-    df_red = _safe_df(
-        """
-        SELECT fecha_hora,
-               SUM(ABS(COALESCE(mw_programados, 0))) AS mw_ini,
-               SUM(ABS(COALESCE(mw_reducidos, 0))) AS mw_fin
-          FROM fact_reduccion_contratos
-         WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) BETWEEN ? AND ?
-           AND (
-               UPPER(TRIM(COALESCE(punto_medida, ''))) = ?
-               OR UPPER(TRIM(COALESCE(punto_medida, ''))) LIKE ?
-           )
-           AND (
-               UPPER(TRIM(COALESCE(agente_contraparte, ''))) = '6GPANAM'
-               OR COALESCE(TRIM(agente_contraparte), '') = ''
-           )
-         GROUP BY fecha_hora
-        """,
-        [f_ini, f_fin, pto, like_pto],
-    )
-    mapa_red = {}
-    if not df_red.empty:
-        for _, r in df_red.iterrows():
-            fh = _fh_clave(r.get("fecha_hora"))
-            if fh:
-                ini_h = float(pd.to_numeric(r.get("mw_ini"), errors="coerce") or 0.0)
-                fin_h = float(pd.to_numeric(r.get("mw_fin"), errors="coerce") or 0.0)
-                mapa_red[fh] = {"mw_ini": ini_h, "mw_fin": fin_h}
+    suma_col_f = sum(mapa_of.values()) if mapa_of else 0.0
+    horas_con_datos = len(mapa_of)
 
-    # 3. Respaldo TCP
-    df_tcp = _safe_df(
-        """
-        SELECT fecha_hora,
-               SUM(ABS(COALESCE(mw_requerida, 0))) AS mw_req,
-               SUM(ABS(COALESCE(mw_declarada, 0))) AS mw_decl,
-               SUM(ABS(COALESCE(mw_predespachados, 0))) AS mw_pred
-          FROM fact_contratos_tcp
-         WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) BETWEEN ? AND ?
-           AND LOWER(TRIM(COALESCE(tipo_transaccion, ''))) = 'r'
-           AND UPPER(TRIM(COALESCE(agente_contraparte, ''))) = '6GPANAM'
-           AND (
-               UPPER(TRIM(COALESCE(punto_medida, ''))) = ?
-               OR UPPER(TRIM(COALESCE(punto_medida, ''))) LIKE ?
-               OR UPPER(TRIM(COALESCE(codigo_nodo, ''))) = ?
-               OR UPPER(TRIM(COALESCE(punto_medida_contraparte, ''))) = ?
-           )
-         GROUP BY fecha_hora
-        """,
-        [f_ini, f_fin, pto, like_pto, pto, pto],
-    )
-    mapa_tcp = {}
-    if not df_tcp.empty:
-        for _, r in df_tcp.iterrows():
-            fh = _fh_clave(r.get("fecha_hora"))
-            if fh:
-                prev = mapa_tcp.get(fh, {"mw_req": 0.0, "mw_decl": 0.0, "mw_pred": 0.0})
-                mapa_tcp[fh] = {
-                    "mw_req": prev["mw_req"] + float(pd.to_numeric(r.get("mw_req"), errors="coerce") or 0.0),
-                    "mw_decl": prev["mw_decl"] + float(pd.to_numeric(r.get("mw_decl"), errors="coerce") or 0.0),
-                    "mw_pred": prev["mw_pred"] + float(pd.to_numeric(r.get("mw_pred"), errors="coerce") or 0.0),
-                }
+    if potencia_base_mwh > 0 and mapa_of:
+        fraccion = suma_col_f / potencia_base_mwh
+        mw_pagar = fraccion * mw_base
+        horas_efectivas = fraccion * horas_totales
+        fuente_principal = "OFERTA"
+    else:
+        mw_pagar = 0.0
+        horas_efectivas = 0.0
+        fuente_principal = "SIN_DATOS"
 
-    horas_efectivas = 0.0
-    suma_mw_mes = 0.0
-    horas_con_reduccion = 0
-    horas_con_datos = 0
-    mwh_reducidos_mes = 0.0
-    conteo_fuentes = {}
-    cur = conn.cursor()
-
-    try:
-        for dia in range(1, ultimo_dia + 1):
-            fecha_dia = f"{anio_int:04d}-{mes_int:02d}-{dia:02d}"
-            for h in range(24):
-                fh = f"{fecha_dia} {h:02d}:00:00"
-                tiene_of = fh in mapa_of
-                tiene_red = fh in mapa_red
-                tiene_tcp = fh in mapa_tcp
-
-                mw_of_h = mapa_of[fh] if tiene_of else 0.0
-                mw_ini_h = mapa_red[fh]["mw_ini"] if tiene_red else 0.0
-                mw_fin_h = mapa_red[fh]["mw_fin"] if tiene_red else 0.0
-                mw_req_h = mapa_tcp[fh]["mw_req"] if tiene_tcp else 0.0
-                mw_decl_h = mapa_tcp[fh]["mw_decl"] if tiene_tcp else 0.0
-                mw_pred_h = mapa_tcp[fh]["mw_pred"] if tiene_tcp else 0.0
-
-                # Prioridad 1: Ofertas de Contratos (Columna F 'POTENCIA (MW)')
-                if tiene_of and mw_base > 0:
-                    mw_disp_h = min(mw_base, mw_of_h)
-                    factor = max(0.0, min(1.0, mw_disp_h / mw_base))
-                    fuente = "OFERTA"
-                    horas_con_datos += 1
-                    if factor < 1.0 - 1e-9:
-                        horas_con_reduccion += 1
-                        mwh_reducidos_mes += max(0.0, mw_base - mw_disp_h)
-                elif tiene_red and mw_ini_h > 1e-9:
-                    factor = max(0.0, min(1.0, mw_fin_h / mw_ini_h))
-                    mw_disp_h = mw_base * factor
-                    if factor < 1.0 - 1e-9:
-                        horas_con_reduccion += 1
-                        mwh_reducidos_mes += max(0.0, mw_ini_h - mw_fin_h)
-                    fuente = "REDUCCION-CONTRATOS"
-                    horas_con_datos += 1
-                elif tiene_tcp and mw_base > 0:
-                    if mw_req_h > 1e-9:
-                        factor = max(0.0, min(1.0, mw_pred_h / mw_req_h))
-                    elif mw_decl_h > 1e-9:
-                        factor = max(0.0, min(1.0, mw_decl_h / mw_base))
-                    else:
-                        factor = max(0.0, min(1.0, mw_pred_h / mw_base))
-                    mw_disp_h = mw_base * factor
-                    fuente = "TCP"
-                    horas_con_datos += 1
-                else:
-                    mw_disp_h = 0.0
-                    factor = 0.0
-                    fuente = "SIN_DATOS"
-
-                suma_mw_mes += mw_disp_h
-                horas_efectivas += factor
-                if fuente != "SIN_DATOS":
-                    conteo_fuentes[fuente] = conteo_fuentes.get(fuente, 0) + 1
-
-                if tiene_of or tiene_red or tiene_tcp:
-                    ejecutar_sql(
-                        cur,
-                        """
-                        INSERT INTO fact_potencia_horaria_mer (
-                            fecha_operacion, fecha_hora, punto_medida,
-                            mw_contrato, mw_ofertados, mw_tcp, mw_reducidos,
-                            factor_disponibilidad, fuente
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT (fecha_hora, punto_medida) DO UPDATE SET
-                            mw_contrato = excluded.mw_contrato,
-                            mw_ofertados = excluded.mw_ofertados,
-                            mw_tcp = excluded.mw_tcp,
-                            mw_reducidos = excluded.mw_reducidos,
-                            factor_disponibilidad = excluded.factor_disponibilidad,
-                            fuente = excluded.fuente
-                        """,
-                        (
-                            fecha_dia,
-                            fh,
-                            pto,
-                            mw_base,
-                            mw_of_h,
-                            mw_pred_h,
-                            mw_fin_h if tiene_red else 0.0,
-                            factor,
-                            fuente,
-                        ),
-                    )
-        conn.commit()
-    except Exception:
-        _safe_rollback()
-    finally:
-        cur.close()
-
-    fuente_principal = (
-        max(conteo_fuentes.items(), key=lambda kv: kv[1])[0]
-        if conteo_fuentes
-        else "SIN_DATOS"
-    )
-    mw_pagar = (suma_mw_mes / horas_totales) if horas_totales > 0 else 0.0
     total_usd = mw_pagar * TARIFA_POTENCIA_6GPANAM
 
     return {
         "punto_medida": pto,
         "mw_base": mw_base,
-        "suma_mw_mes": round(suma_mw_mes, 3),
+        "suma_col_f": round(suma_col_f, 3),
+        "potencia_base_mwh": round(potencia_base_mwh, 3),
         "horas_efectivas": round(horas_efectivas, 4),
         "horas_totales": horas_totales,
         "horas_con_datos": horas_con_datos,
-        "horas_con_reduccion": horas_con_reduccion,
-        "mwh_reducidos_mes": round(mwh_reducidos_mes, 3),
+        "horas_con_reduccion": 0,
+        "mwh_reducidos_mes": 0.0,
         "fuente_principal": fuente_principal,
         "mw_pagar": round(mw_pagar, 4),
         "tarifa_usd_mw": TARIFA_POTENCIA_6GPANAM,
