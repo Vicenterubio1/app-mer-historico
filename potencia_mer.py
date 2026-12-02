@@ -31,6 +31,11 @@ def _tabla_reduccion_ref(conn):
 
 
 def asegurar_tablas_potencia(conn):
+    try:
+        conn.rollback()
+    except Exception:
+        pass
+
     cur = conn.cursor()
     tbl_red = _tabla_reduccion_ref(conn)
     tbl_pot = "mer.fact_potencia_horaria_mer" if es_postgres(conn) else "fact_potencia_horaria_mer"
@@ -170,9 +175,18 @@ def _fh_clave(val):
     return s[:19]
 
 
+def _variantes_compactas(texto):
+    base = _sin_tildes(_limpiar_str(texto)).upper()
+    if not base:
+        return set()
+    compacto = re.sub(r"[^A-Z0-9]", "", base)
+    return {base, compacto}
+
+
 def parsear_y_guardar_reduccion_contratos(conn, xl_file, fecha_operacion, codigo_osom, pais):
     asegurar_tablas_potencia(conn)
     tbl_red = _tabla_reduccion_ref(conn)
+    f_op_iso = _normalizar_fecha_iso(fecha_operacion) or str(fecha_operacion)[:10]
 
     hoja_red = None
     for nombre in xl_file.sheet_names:
@@ -185,7 +199,7 @@ def parsear_y_guardar_reduccion_contratos(conn, xl_file, fecha_operacion, codigo
     ejecutar_sql(
         cur,
         f"DELETE FROM {tbl_red} WHERE fecha_operacion = ? AND codigo_osom = ?",
-        (fecha_operacion, codigo_osom),
+        (f_op_iso, codigo_osom),
     )
 
     if not hoja_red:
@@ -265,37 +279,44 @@ def parsear_y_guardar_reduccion_contratos(conn, xl_file, fecha_operacion, codigo
         if ini_val <= 1e-9 and fin_val <= 1e-9 and not pto:
             continue
 
-        fecha_hora = f"{fecha_operacion} {hora_str}"
-        ejecutar_sql(
-            cur,
-            f"""
-            INSERT INTO {tbl_red} (
-                fecha_operacion, fecha_hora, codigo_osom, pais,
-                codigo_agente, agente_contraparte, codigo_contrato, punto_medida,
-                mw_programados, mw_reducidos, motivo
+        fecha_hora = f"{f_op_iso} {hora_str}"
+        try:
+            ejecutar_sql(
+                cur,
+                f"""
+                INSERT INTO {tbl_red} (
+                    fecha_operacion, fecha_hora, codigo_osom, pais,
+                    codigo_agente, agente_contraparte, codigo_contrato, punto_medida,
+                    mw_programados, mw_reducidos, motivo
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (fecha_hora, codigo_osom, codigo_agente, agente_contraparte, codigo_contrato, punto_medida)
+                DO UPDATE SET
+                    mw_programados = excluded.mw_programados,
+                    mw_reducidos = excluded.mw_reducidos,
+                    motivo = excluded.motivo
+                """,
+                (
+                    f_op_iso,
+                    fecha_hora,
+                    codigo_osom,
+                    pais,
+                    ag,
+                    cp,
+                    cto,
+                    pto,
+                    ini_val,
+                    fin_val,
+                    mot,
+                ),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (fecha_hora, codigo_osom, codigo_agente, agente_contraparte, codigo_contrato, punto_medida)
-            DO UPDATE SET
-                mw_programados = excluded.mw_programados,
-                mw_reducidos = excluded.mw_reducidos,
-                motivo = excluded.motivo
-            """,
-            (
-                fecha_operacion,
-                fecha_hora,
-                codigo_osom,
-                pais,
-                ag,
-                cp,
-                cto,
-                pto,
-                ini_val,
-                fin_val,
-                mot,
-            ),
-        )
-        insertados += 1
+            insertados += 1
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            continue
 
     conn.commit()
     cur.close()
@@ -336,8 +357,9 @@ def sincronizar_reducciones_desde_zip_o_carpeta(conn, origen_path):
 def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=None):
     """
     Calcula el cargo mensual por potencia desde BD considerando:
-    - Disponibilidad horaria en dim_precios_ofertas_horarios (si existe en el mes)
-    - Reducciones de contrato en fact_reduccion_contratos (mw_programados - mw_reducidos)
+    1. Disponibilidad horaria en dim_precios_ofertas_horarios (si existe en el mes).
+    2. Reducciones de contrato en fact_reduccion_contratos (mw_programados - mw_reducidos),
+       aplicándose también cuando hay disponibilidad por oferta.
     """
     asegurar_tablas_potencia(conn)
     pto = _limpiar_str(punto_medida).upper()
@@ -375,8 +397,10 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
     if pto and pto not in candidatos_nodo:
         candidatos_nodo.append(pto)
 
-    candidatos_norm = {_sin_tildes(c).upper() for c in candidatos_nodo if c}
-    pto_norm = _sin_tildes(pto).upper()
+    candidatos_norm = set()
+    for c in candidatos_nodo:
+        candidatos_norm |= _variantes_compactas(c)
+    candidatos_norm |= _variantes_compactas(pto)
 
     # 1. Reducciones de contrato del mes para el punto de medida
     tbl_red = _tabla_reduccion_ref(conn)
@@ -384,26 +408,32 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
     horas_con_reduccion = 0
     df_red = _safe_df(
         f"""
-        SELECT fecha_hora,
+        SELECT fecha_operacion,
+               fecha_hora,
                UPPER(TRIM(COALESCE(punto_medida, ''))) AS punto_medida,
                COALESCE(mw_programados, 0.0) AS mw_programados,
                COALESCE(mw_reducidos, 0.0) AS mw_reducidos
           FROM {tbl_red}
-         WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) LIKE ?
         """,
-        [f"{prefijo_mes}%"],
+        [],
     )
     if not df_red.empty:
         red_por_fh = {}
         for _, r in df_red.iterrows():
-            pto_r = _sin_tildes(_limpiar_str(r.get("punto_medida"))).upper()
-            if pto_norm and pto_r != pto_norm and pto_r not in candidatos_norm:
+            f_op = _normalizar_fecha_iso(r.get("fecha_operacion")) or _fh_clave(r.get("fecha_hora"))[:10]
+            if not f_op or not f_op.startswith(prefijo_mes):
                 continue
+
+            pto_r = _limpiar_str(r.get("punto_medida")).upper()
+            vars_r = _variantes_compactas(pto_r) | _variantes_compactas(_canonizar_nodo(pto_r))
+            if not (vars_r & candidatos_norm):
+                continue
+
             ini_v = float(pd.to_numeric(r.get("mw_programados"), errors="coerce") or 0.0)
             fin_v = float(pd.to_numeric(r.get("mw_reducidos"), errors="coerce") or 0.0)
             recorte = max(0.0, ini_v - fin_v)
             if recorte > 1e-9:
-                fh_k = _fh_clave(r.get("fecha_hora"))
+                fh_k = _fh_clave(r.get("fecha_hora")) or f"{f_op} 00:00:00"
                 red_por_fh[fh_k] = red_por_fh.get(fh_k, 0.0) + recorte
 
         mwh_reducidos_mes = sum(red_por_fh.values())
@@ -424,9 +454,10 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
     )
     if not df_of.empty and "disponibilidad_mw" in df_of.columns:
         for _, r in df_of.iterrows():
-            nd_raw = _sin_tildes(_limpiar_str(r.get("nodo"))).upper()
+            nd_raw = _limpiar_str(r.get("nodo")).upper()
             nd_can = _canonizar_nodo(nd_raw)
-            if nd_raw not in candidatos_norm and nd_can not in candidatos_norm:
+            vars_nd = _variantes_compactas(nd_raw) | _variantes_compactas(nd_can)
+            if not (vars_nd & candidatos_norm):
                 continue
             f_op = _normalizar_fecha_iso(r.get("fecha_operacion"))
             if not f_op or not f_op.startswith(prefijo_mes):
@@ -443,13 +474,12 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
     if potencia_base_mwh > 0:
         if mapa_of:
             mwh_netos = max(0.0, suma_col_f - mwh_reducidos_mes)
-            fraccion = mwh_netos / potencia_base_mwh
             fuente_principal = "OFERTA+REDUCCION" if mwh_reducidos_mes > 0 else "OFERTA"
         else:
             mwh_netos = max(0.0, potencia_base_mwh - mwh_reducidos_mes)
-            fraccion = mwh_netos / potencia_base_mwh
             fuente_principal = "BASE+REDUCCION" if mwh_reducidos_mes > 0 else "BASE"
 
+        fraccion = mwh_netos / potencia_base_mwh
         mw_pagar = fraccion * mw_base
         horas_efectivas = fraccion * horas_totales
     else:
