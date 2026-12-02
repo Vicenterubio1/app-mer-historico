@@ -22,13 +22,21 @@ from reportlab.lib.utils import ImageReader
 
 from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres
 from catalogo_oficial_mer import DIRECTORIO_AGENTES_MER
-from ofertas_mer import (
-    obtener_mapa_precios_ofertas,
-    obtener_mapa_asociaciones_ofertas,
-)
+import ofertas_mer as _ofertas_mod
 from potencia_mer import (
     TARIFA_POTENCIA_6GPANAM,
     calcular_potencia_mensual_bd,
+)
+
+obtener_mapa_precios_ofertas = getattr(
+    _ofertas_mod,
+    "obtener_mapa_precios_ofertas",
+    lambda conn, fecha_inicio=None, fecha_fin=None: ({}, {}),
+)
+obtener_mapa_asociaciones_ofertas = getattr(
+    _ofertas_mod,
+    "obtener_mapa_asociaciones_ofertas",
+    lambda conn: {},
 )
 
 MESES_CORTO_ES = {
@@ -374,9 +382,9 @@ def _fmt_usd_con_unidad(val):
 def construir_datos_mensuales_agente(conn, anio, mes, codigo_agente):
     """
     Construye la estructura condensada por día (01 al último día del mes) de un agente:
-      - Contratos agrupados por (tipo_transaccion ['r'|'i'], agente_contraparte, punto_medida),
-        incluyendo MWh, US$/MWh y Total US$ por día.
-      - Compras y Ventas de Oportunidad (MWh, US$/MWh, Total US$), incluyendo flexibilidad de ENEE.
+    - Contratos agrupados por (tipo_transaccion ['r'|'i'], agente_contraparte, punto_medida),
+      incluyendo MWh, US$/MWh y Total US$ por día.
+    - Compras y Ventas de Oportunidad (MWh, US$/MWh, Total US$), incluyendo flexibilidad de ENEE.
     """
     _asegurar_columnas_mensual(conn)
 
