@@ -19,6 +19,10 @@ MAPA_NODO_A_PUNTOS = {
 }
 
 
+def _tabla_ofertas(conn):
+    return "mer.dim_precios_ofertas_horarios" if es_postgres(conn) else "dim_precios_ofertas_horarios"
+
+
 def _sin_tildes(texto):
     if not texto:
         return ""
@@ -51,11 +55,21 @@ def expandir_alias_nodo(nodo, nodos_disponibles=None):
 
 
 def asegurar_tabla_ofertas(conn):
+    try:
+        conn.rollback()
+    except Exception:
+        pass
+
     cur = conn.cursor()
+    tbl = _tabla_ofertas(conn)
+
+    if es_postgres(conn):
+        ejecutar_sql(cur, "CREATE SCHEMA IF NOT EXISTS mer")
+
     ejecutar_sql(
         cur,
-        """
-        CREATE TABLE IF NOT EXISTS dim_precios_ofertas_horarios (
+        f"""
+        CREATE TABLE IF NOT EXISTS {tbl} (
             nodo TEXT NOT NULL,
             fecha_operacion TEXT NOT NULL,
             hora TEXT NOT NULL,
@@ -67,16 +81,37 @@ def asegurar_tabla_ofertas(conn):
         )
         """,
     )
-    try:
-        ejecutar_sql(
-            cur,
-            "ALTER TABLE dim_precios_ofertas_horarios ADD COLUMN disponibilidad_mw DOUBLE PRECISION DEFAULT 0",
+
+    if es_postgres(conn):
+        cur.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'mer'
+              AND table_name = 'dim_precios_ofertas_horarios'
+            """
         )
-    except Exception:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
+        cols_existentes = {str(r[0]).lower() for r in cur.fetchall()}
+        for col_name, ddl in (
+            ("unidad", "ALTER TABLE mer.dim_precios_ofertas_horarios ADD COLUMN unidad TEXT DEFAULT ''"),
+            ("precio_usd_mwh", "ALTER TABLE mer.dim_precios_ofertas_horarios ADD COLUMN precio_usd_mwh DOUBLE PRECISION DEFAULT 0"),
+            ("disponibilidad_mw", "ALTER TABLE mer.dim_precios_ofertas_horarios ADD COLUMN disponibilidad_mw DOUBLE PRECISION DEFAULT 0"),
+            ("archivo_origen", "ALTER TABLE mer.dim_precios_ofertas_horarios ADD COLUMN archivo_origen TEXT DEFAULT ''"),
+        ):
+            if col_name not in cols_existentes:
+                ejecutar_sql(cur, ddl)
+    else:
+        cur.execute("PRAGMA table_info(dim_precios_ofertas_horarios)")
+        cols_existentes = {str(r[1]).lower() for r in cur.fetchall()}
+        for col_name, ddl in (
+            ("unidad", "ALTER TABLE dim_precios_ofertas_horarios ADD COLUMN unidad TEXT DEFAULT ''"),
+            ("precio_usd_mwh", "ALTER TABLE dim_precios_ofertas_horarios ADD COLUMN precio_usd_mwh REAL DEFAULT 0"),
+            ("disponibilidad_mw", "ALTER TABLE dim_precios_ofertas_horarios ADD COLUMN disponibilidad_mw REAL DEFAULT 0"),
+            ("archivo_origen", "ALTER TABLE dim_precios_ofertas_horarios ADD COLUMN archivo_origen TEXT DEFAULT ''"),
+        ):
+            if col_name not in cols_existentes:
+                ejecutar_sql(cur, ddl)
+
     conn.commit()
     cur.close()
 
@@ -185,6 +220,7 @@ def _detectar_nodo_archivo(nombre_archivo, df_raw):
 def cargar_ofertas_excel(conn, archivos_subidos):
     """Lee archivos Excel de ofertas (FECHA, HORA, UNIDAD, COSTO VG [$/MWh], POTENCIA (MW))."""
     asegurar_tabla_ofertas(conn)
+    tbl = _tabla_ofertas(conn)
     cur = conn.cursor()
     filas_cargadas = 0
     nodos_detectados = set()
@@ -255,24 +291,31 @@ def cargar_ofertas_excel(conn, archivos_subidos):
                 precio_val = float(precio_num) if precio_num is not None and pd.notna(precio_num) else 0.0
                 pot_val = max(0.0, float(pot_num)) if pot_num is not None and pd.notna(pot_num) else 0.0
 
-                ejecutar_sql(
-                    cur,
-                    """
-                    INSERT INTO dim_precios_ofertas_horarios (
-                        nodo, fecha_operacion, hora, unidad,
-                        precio_usd_mwh, disponibilidad_mw, archivo_origen
+                try:
+                    ejecutar_sql(
+                        cur,
+                        f"""
+                        INSERT INTO {tbl} (
+                            nodo, fecha_operacion, hora, unidad,
+                            precio_usd_mwh, disponibilidad_mw, archivo_origen
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (nodo, fecha_operacion, hora) DO UPDATE SET
+                            unidad = excluded.unidad,
+                            precio_usd_mwh = excluded.precio_usd_mwh,
+                            disponibilidad_mw = excluded.disponibilidad_mw,
+                            archivo_origen = excluded.archivo_origen
+                        """,
+                        (nodo_arch, f_iso, h_iso, unidad_val, precio_val, pot_val, nombre_arch),
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (nodo, fecha_operacion, hora) DO UPDATE SET
-                        unidad = excluded.unidad,
-                        precio_usd_mwh = excluded.precio_usd_mwh,
-                        disponibilidad_mw = excluded.disponibilidad_mw,
-                        archivo_origen = excluded.archivo_origen
-                    """,
-                    (nodo_arch, f_iso, h_iso, unidad_val, precio_val, pot_val, nombre_arch),
-                )
-                filas_cargadas += 1
-                nodos_detectados.add(nodo_arch)
+                    filas_cargadas += 1
+                    nodos_detectados.add(nodo_arch)
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    continue
 
     conn.commit()
     cur.close()
@@ -285,7 +328,7 @@ def cargar_ofertas_excel(conn, archivos_subidos):
 def listar_nodos_ofertas_disponibles(conn):
     try:
         asegurar_tabla_ofertas(conn)
-        tbl = "mer.dim_precios_ofertas_horarios" if es_postgres(conn) else "dim_precios_ofertas_horarios"
+        tbl = _tabla_ofertas(conn)
         df = ejecutar_consulta_df(f"SELECT DISTINCT UPPER(TRIM(nodo)) AS nodo FROM {tbl}", conn)
         return df["nodo"].dropna().tolist() if not df.empty else []
     except Exception:
@@ -298,7 +341,7 @@ def listar_nodos_ofertas_disponibles(conn):
 
 def obtener_mapa_precios_ofertas(conn, fecha_inicio=None, fecha_fin=None):
     asegurar_tabla_ofertas(conn)
-    tbl = "mer.dim_precios_ofertas_horarios" if es_postgres(conn) else "dim_precios_ofertas_horarios"
+    tbl = _tabla_ofertas(conn)
     sql = f"SELECT nodo, fecha_operacion, hora, precio_usd_mwh FROM {tbl}"
     params = []
     if fecha_inicio and fecha_fin:
@@ -328,7 +371,7 @@ def obtener_mapa_precios_ofertas(conn, fecha_inicio=None, fecha_fin=None):
 def obtener_disponibilidad_ofertas(conn, fecha_inicio=None, fecha_fin=None):
     """Devuelve {(nodo_canonico, fecha_operacion, hora): disponibilidad_mw}."""
     asegurar_tabla_ofertas(conn)
-    tbl = "mer.dim_precios_ofertas_horarios" if es_postgres(conn) else "dim_precios_ofertas_horarios"
+    tbl = _tabla_ofertas(conn)
     sql = f"SELECT nodo, fecha_operacion, hora, disponibilidad_mw FROM {tbl}"
     params = []
     if fecha_inicio and fecha_fin:
