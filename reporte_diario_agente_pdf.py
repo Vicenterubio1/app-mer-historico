@@ -21,10 +21,22 @@ from reportlab.lib.utils import ImageReader
 
 from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres
 from catalogo_oficial_mer import DIRECTORIO_AGENTES_MER
-from ofertas_mer import (
-    obtener_mapa_precios_ofertas,
-    obtener_mapa_asociaciones_ofertas,
-    expandir_alias_nodo,
+import ofertas_mer as _ofertas_mod
+
+obtener_mapa_precios_ofertas = getattr(
+    _ofertas_mod,
+    "obtener_mapa_precios_ofertas",
+    lambda conn, fecha_inicio=None, fecha_fin=None: ({}, {}),
+)
+obtener_mapa_asociaciones_ofertas = getattr(
+    _ofertas_mod,
+    "obtener_mapa_asociaciones_ofertas",
+    lambda conn: {},
+)
+expandir_alias_nodo = getattr(
+    _ofertas_mod,
+    "expandir_alias_nodo",
+    lambda nodo, nodos_disponibles=None: [nodo] if nodo else [],
 )
 
 MESES_CORTO_ES = {
@@ -292,7 +304,6 @@ def _resolver_precio_item(item, hora_str, fecha_str, precios_contratos, mapa_ofe
     nodos_bd = mapa_ofertas_bd.get("nodos", []) if isinstance(mapa_ofertas_bd, dict) else []
     vars_nodo = _candidatos_nodo_con_alias(nodo_obj, nodos_disponibles=nodos_bd)
 
-    # 1. Ofertas cargadas en BD (dim_precios_ofertas_horarios) por nodo y fecha/hora exactas
     if isinstance(mapa_ofertas_bd, dict) and vars_nodo:
         p_fh = mapa_ofertas_bd.get("por_fh") or {}
         p_h = mapa_ofertas_bd.get("por_h") or {}
@@ -307,14 +318,12 @@ def _resolver_precio_item(item, hora_str, fecha_str, precios_contratos, mapa_ofe
             if (v, h_raw) in p_h:
                 return float(p_h[(v, h_raw)] or 0.0)
 
-    # 2. Precio explícito por hora dentro del item si existe
     precios_hora_item = item.get("precios_hora")
     if isinstance(precios_hora_item, dict):
         for k_h in (h_full, h_raw):
             if k_h in precios_hora_item and precios_hora_item[k_h] is not None:
                 return float(precios_hora_item[k_h] or 0.0)
 
-    # 3. Mapa externo pasado a construir_datos_diarios_agente (solo claves horarias)
     if isinstance(precios_contratos, dict):
         if "por_fh" in precios_contratos or "por_h" in precios_contratos:
             p_fh = precios_contratos.get("por_fh") or {}
