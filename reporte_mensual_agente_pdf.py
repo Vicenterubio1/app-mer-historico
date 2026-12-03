@@ -105,10 +105,25 @@ def _limpiar_str(val):
 
 
 def _normalizar_hora_corta(val):
+    """Extrae la hora (00..23) evitando capturar el año en cadenas 'YYYY-MM-DD HH:MM:SS'."""
+    if isinstance(val, (datetime, pd.Timestamp)):
+        return f"{val.hour:02d}"
     s = _limpiar_str(val)
     if not s:
         return "00"
-    m = re.search(r"(?:^|\s|T)(\d{1,2})(?::\d{2})?", s)
+    # Eliminar prefijo de fecha ISO o DD/MM/YYYY si viene incluido
+    s_sin_fecha = re.sub(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}[\sT]*", "", s)
+    s_sin_fecha = re.sub(r"^\d{1,2}[-/]\d{1,2}[-/]\d{2,4}[\sT]*", "", s_sin_fecha).strip()
+
+    m_hm = re.search(r"(\d{1,2}):\d{2}", s_sin_fecha)
+    if m_hm:
+        h = int(m_hm.group(1))
+        if h == 24:
+            h = 0
+        if 0 <= h <= 23:
+            return f"{h:02d}"
+
+    m = re.match(r"^(\d{1,2})$", s_sin_fecha)
     if m:
         h = int(m.group(1))
         if h == 24:
@@ -261,6 +276,7 @@ def _indexar_ofertas_mensual(por_fh_raw, por_h_raw):
     por_fh = {}
     por_h = {}
     nodos_detectados = set()
+    fechas_por_nodo = {}
 
     if isinstance(por_fh_raw, dict):
         for (nodo, f_op, h_str), pr in por_fh_raw.items():
@@ -274,6 +290,8 @@ def _indexar_ofertas_mensual(por_fh_raw, por_h_raw):
             f_clean = _limpiar_str(f_op)[:10]
             horas_k = _claves_hora(h_str)
             for var in _variantes_nodo_estricto(nodo_u):
+                if f_clean:
+                    fechas_por_nodo.setdefault(var, set()).add(f_clean)
                 for hk in horas_k:
                     if f_clean:
                         por_fh[(var, f_clean, hk)] = val
@@ -295,7 +313,12 @@ def _indexar_ofertas_mensual(por_fh_raw, por_h_raw):
                     if (var, hk) not in por_h:
                         por_h[(var, hk)] = val
 
-    return {"por_fh": por_fh, "por_h": por_h, "nodos": sorted(nodos_detectados)}
+    return {
+        "por_fh": por_fh,
+        "por_h": por_h,
+        "nodos": sorted(nodos_detectados),
+        "fechas_por_nodo": fechas_por_nodo,
+    }
 
 
 def _obtener_mapa_precios_ofertas_mensual(conn, f_ini, f_fin):
@@ -328,16 +351,21 @@ def _resolver_precio_registro_mensual(tipo, contraparte, punto, fecha_str, hora_
 
     p_fh = mapa_ofertas.get("por_fh") or {}
     p_h = mapa_ofertas.get("por_h") or {}
+    fechas_nodo = mapa_ofertas.get("fechas_por_nodo") or {}
 
     for v in vars_nodo:
         if fecha_str:
             for hk in horas_k:
                 if (v, fecha_str, hk) in p_fh:
                     return float(p_fh[(v, fecha_str, hk)] or 0.0)
-    for v in vars_nodo:
-        for hk in horas_k:
-            if (v, hk) in p_h:
-                return float(p_h[(v, hk)] or 0.0)
+
+    # Solo usar respaldo por hora si esa fecha no tiene registros explícitos para el nodo
+    tiene_fecha_explicita = any(fecha_str in fechas_nodo.get(v, ()) for v in vars_nodo)
+    if not tiene_fecha_explicita:
+        for v in vars_nodo:
+            for hk in horas_k:
+                if (v, hk) in p_h:
+                    return float(p_h[(v, hk)] or 0.0)
 
     return 0.0
 
