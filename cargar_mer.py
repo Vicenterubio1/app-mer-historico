@@ -57,14 +57,25 @@ def calcular_hash_bytes(data_bytes):
     return hashlib.sha256(data_bytes).hexdigest()
 
 
+def _tabla_calificada(conn, tabla: str) -> str:
+    if es_postgres(conn) and "." not in tabla:
+        return f"{ESQUEMA_PG}.{tabla}"
+    return tabla
+
+
+def _asegurar_sp_cursor(conn, cur):
+    if es_postgres(conn):
+        cur.execute(f"SET search_path TO {ESQUEMA_PG}, public;")
+
+
 def asegurar_columnas_extra(conn):
     """Agrega tipo_oferta y punto_medida_contraparte a fact_contratos_tcp si aún no existen."""
     cur = conn.cursor()
     try:
         if es_postgres(conn):
-            cur.execute(f"SET search_path TO {ESQUEMA_PG}, public;")
-            cur.execute("ALTER TABLE fact_contratos_tcp ADD COLUMN IF NOT EXISTS tipo_oferta TEXT DEFAULT '';")
-            cur.execute("ALTER TABLE fact_contratos_tcp ADD COLUMN IF NOT EXISTS punto_medida_contraparte TEXT DEFAULT '';")
+            _asegurar_sp_cursor(conn, cur)
+            cur.execute(f"ALTER TABLE {ESQUEMA_PG}.fact_contratos_tcp ADD COLUMN IF NOT EXISTS tipo_oferta TEXT DEFAULT '';")
+            cur.execute(f"ALTER TABLE {ESQUEMA_PG}.fact_contratos_tcp ADD COLUMN IF NOT EXISTS punto_medida_contraparte TEXT DEFAULT '';")
         else:
             cur.execute("PRAGMA table_info(fact_contratos_tcp);")
             cols = [r[1].lower() for r in cur.fetchall()]
@@ -83,37 +94,39 @@ def inicializar_bd(conn):
     inicializar_esquema_completo(conn)
     asegurar_columnas_extra(conn)
     cur = conn.cursor()
-    if es_postgres(conn):
-        cur.execute(f"SET search_path TO {ESQUEMA_PG}, public;")
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS fact_flujos_rtr (
-                id SERIAL PRIMARY KEY,
-                fecha_operacion TEXT NOT NULL,
-                fecha_hora TEXT NOT NULL,
-                bus_i TEXT,
-                bus_j TEXT,
-                ckt TEXT,
-                flujo_mer_mw DOUBLE PRECISION,
-                perdidas_mer_mw DOUBLE PRECISION,
-                flujo_nacional_mw DOUBLE PRECISION
-            );
-        """)
-    else:
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS fact_flujos_rtr (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                fecha_operacion TEXT NOT NULL,
-                fecha_hora TEXT NOT NULL,
-                bus_i TEXT,
-                bus_j TEXT,
-                ckt TEXT,
-                flujo_mer_mw REAL,
-                perdidas_mer_mw REAL,
-                flujo_nacional_mw REAL
-            );
-        """)
-    conn.commit()
-    cur.close()
+    try:
+        if es_postgres(conn):
+            _asegurar_sp_cursor(conn, cur)
+            cur.execute(f"""
+                CREATE TABLE IF NOT EXISTS {ESQUEMA_PG}.fact_flujos_rtr (
+                    id SERIAL PRIMARY KEY,
+                    fecha_operacion TEXT NOT NULL,
+                    fecha_hora TEXT NOT NULL,
+                    bus_i TEXT,
+                    bus_j TEXT,
+                    ckt TEXT,
+                    flujo_mer_mw DOUBLE PRECISION,
+                    perdidas_mer_mw DOUBLE PRECISION,
+                    flujo_nacional_mw DOUBLE PRECISION
+                );
+            """)
+        else:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS fact_flujos_rtr (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fecha_operacion TEXT NOT NULL,
+                    fecha_hora TEXT NOT NULL,
+                    bus_i TEXT,
+                    bus_j TEXT,
+                    ckt TEXT,
+                    flujo_mer_mw REAL,
+                    perdidas_mer_mw REAL,
+                    flujo_nacional_mw REAL
+                );
+            """)
+        conn.commit()
+    finally:
+        cur.close()
 
 
 def extraer_metadatos_nombre(nombre_archivo):
@@ -411,21 +424,25 @@ def parsear_hoja_rtr(xl, fecha_op):
     return pd.DataFrame(registros)
 
 
-def _insertar_df_en_tabla(cur, tabla, df):
+def _insertar_df_en_tabla(conn, cur, tabla, df):
     if df.empty:
         return 0
+    _asegurar_sp_cursor(conn, cur)
+    tabla_obj = _tabla_calificada(conn, tabla)
     cols = list(df.columns)
     filas = [tuple(None if pd.isna(x) else x for x in r) for r in df[cols].to_numpy()]
-    insertar_lote(cur, tabla, cols, filas)
+    insertar_lote(cur, tabla_obj, cols, filas)
     return len(filas)
 
 
 def _asegurar_reduccion_cargada(conn, cur, xl, fecha_op, osom, pais):
     """Sincroniza REDUCCION-CONTRATOS si no hay filas guardadas para esa fecha y OSOM."""
     try:
+        _asegurar_sp_cursor(conn, cur)
+        tbl_red = _tabla_calificada(conn, "fact_reduccion_contratos")
         ejecutar_sql(
             cur,
-            "SELECT COUNT(*) FROM fact_reduccion_contratos WHERE fecha_operacion = ? AND codigo_osom = ?",
+            f"SELECT COUNT(*) FROM {tbl_red} WHERE fecha_operacion = ? AND codigo_osom = ?",
             (fecha_op, osom),
         )
         cnt = (cur.fetchone()[0] or 0)
@@ -456,11 +473,18 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
     hash_actual = calcular_hash_bytes(contenido_bytes)
     cur = conn.cursor()
     try:
+        _asegurar_sp_cursor(conn, cur)
+        tbl_arch = _tabla_calificada(conn, "dim_archivos_cargados")
+        tbl_tcp = _tabla_calificada(conn, "fact_contratos_tcp")
+        tbl_top = _tabla_calificada(conn, "fact_oportunidad_top")
+        tbl_pex = _tabla_calificada(conn, "fact_precios_exante")
+        tbl_rtr = _tabla_calificada(conn, "fact_flujos_rtr")
+
         ejecutar_sql(
             cur,
-            """
+            f"""
             SELECT archivo_origen, hash_archivo, fecha_publicacion_eor
-            FROM dim_archivos_cargados
+            FROM {tbl_arch}
             WHERE fecha_operacion = ? AND codigo_osom = ?
             """,
             (fecha_op, osom),
@@ -475,8 +499,8 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
             if hash_prev == hash_actual:
                 ejecutar_sql(
                     cur,
-                    """
-                    SELECT COUNT(*) FROM fact_contratos_tcp
+                    f"""
+                    SELECT COUNT(*) FROM {tbl_tcp}
                     WHERE fecha_operacion = ? AND pais = ?
                       AND COALESCE(TRIM(tipo_oferta), '') != ''
                       AND COALESCE(TRIM(punto_medida_contraparte), '') != ''
@@ -517,8 +541,8 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
         df_top = parsear_hoja_top(xl, fecha_op, pais)
         df_rtr = parsear_hoja_rtr(xl, fecha_op)
 
-        ejecutar_sql(cur, "DELETE FROM fact_contratos_tcp WHERE fecha_operacion = ? AND pais = ?", (fecha_op, pais))
-        ejecutar_sql(cur, "DELETE FROM fact_oportunidad_top WHERE fecha_operacion = ? AND pais = ?", (fecha_op, pais))
+        ejecutar_sql(cur, f"DELETE FROM {tbl_tcp} WHERE fecha_operacion = ? AND pais = ?", (fecha_op, pais))
+        ejecutar_sql(cur, f"DELETE FROM {tbl_top} WHERE fecha_operacion = ? AND pais = ?", (fecha_op, pais))
 
         n_pex = 0
         if not df_pex.empty:
@@ -528,18 +552,18 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
                 placeholders = ", ".join(["?"] * len(nodos_unicos))
                 ejecutar_sql(
                     cur,
-                    f"DELETE FROM fact_precios_exante WHERE fecha_operacion = ? AND codigo_nodo IN ({placeholders})",
+                    f"DELETE FROM {tbl_pex} WHERE fecha_operacion = ? AND codigo_nodo IN ({placeholders})",
                     [fecha_op] + nodos_unicos,
                 )
-            n_pex = _insertar_df_en_tabla(cur, "fact_precios_exante", df_pex)
+            n_pex = _insertar_df_en_tabla(conn, cur, tbl_pex, df_pex)
 
-        n_tcp = _insertar_df_en_tabla(cur, "fact_contratos_tcp", df_tcp) if not df_tcp.empty else 0
-        n_top = _insertar_df_en_tabla(cur, "fact_oportunidad_top", df_top) if not df_top.empty else 0
+        n_tcp = _insertar_df_en_tabla(conn, cur, tbl_tcp, df_tcp) if not df_tcp.empty else 0
+        n_top = _insertar_df_en_tabla(conn, cur, tbl_top, df_top) if not df_top.empty else 0
 
         n_rtr = 0
         if not df_rtr.empty:
-            ejecutar_sql(cur, "DELETE FROM fact_flujos_rtr WHERE fecha_operacion = ?", (fecha_op,))
-            n_rtr = _insertar_df_en_tabla(cur, "fact_flujos_rtr", df_rtr)
+            ejecutar_sql(cur, f"DELETE FROM {tbl_rtr} WHERE fecha_operacion = ?", (fecha_op,))
+            n_rtr = _insertar_df_en_tabla(conn, cur, tbl_rtr, df_rtr)
 
         print(f"   -> Filas guardadas: PEX={n_pex}, TCP={n_tcp}, TOP={n_top}, RTR={n_rtr}")
 
@@ -564,8 +588,8 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
         nombre_osom = MAPA_OSOM_NOMBRE.get(osom, osom)
         ejecutar_sql(
             cur,
-            """
-            INSERT INTO dim_archivos_cargados (
+            f"""
+            INSERT INTO {tbl_arch} (
                 fecha_operacion, codigo_osom, pais, nombre_osom, archivo_origen,
                 timestamp_version, fecha_carga, fecha_publicacion_eor, hash_archivo
             )
