@@ -88,6 +88,16 @@ def _limpiar_str(val):
     return s
 
 
+def _a_float(val, default=0.0):
+    if val is None or pd.isna(val):
+        return float(default)
+    try:
+        res = float(val)
+        return float(default) if pd.isna(res) else res
+    except Exception:
+        return float(default)
+
+
 def _normalizar_hora_hh00(val):
     s = _limpiar_str(val)
     if not s:
@@ -95,6 +105,11 @@ def _normalizar_hora_hh00(val):
     m = re.match(r"^(\d{1,2})(?::(\d{1,2}))?(?::(\d{1,2}))?$", s)
     if m:
         h = int(m.group(1))
+        if 0 <= h <= 23:
+            return f"{h:02d}:00"
+    m_dt = re.search(r"[T\s](\d{1,2}):\d{2}", s)
+    if m_dt:
+        h = int(m_dt.group(1))
         if 0 <= h <= 23:
             return f"{h:02d}:00"
     return ""
@@ -407,7 +422,11 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
     try:
         if es_postgres(conn):
             sql_tcp = """
-                SELECT TO_CHAR(fecha_hora::timestamp, 'HH24') AS hora_str,
+                SELECT COALESCE(
+                           NULLIF(SUBSTR(TRIM(CAST(fecha_hora AS TEXT)), 12, 2), ''),
+                           ''
+                       ) AS hora_str,
+                       CAST(fecha_hora AS TEXT) AS fecha_hora_raw,
                        LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
                        UPPER(TRIM(COALESCE(agente_contraparte, ''))) AS contraparte,
                        TRIM(COALESCE(punto_medida, '')) AS punto,
@@ -415,23 +434,31 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
                        LOWER(TRIM(COALESCE(tipo_oferta, ''))) AS tipo_oferta,
                        COALESCE(mw_predespachados, 0.0) AS mwh
                 FROM mer.fact_contratos_tcp
-                WHERE fecha_operacion = ?
+                WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) = ?
                   AND UPPER(TRIM(codigo_agente)) = ?
                   AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
             """
             sql_top = """
-                SELECT TO_CHAR(fecha_hora::timestamp, 'HH24') AS hora_str,
+                SELECT COALESCE(
+                           NULLIF(SUBSTR(TRIM(CAST(fecha_hora AS TEXT)), 12, 2), ''),
+                           ''
+                       ) AS hora_str,
+                       CAST(fecha_hora AS TEXT) AS fecha_hora_raw,
                        LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
                        COALESCE(precio_exante, 0.0) AS precio,
                        COALESCE(mw_predespachados, 0.0) AS mwh
                 FROM mer.fact_oportunidad_top
-                WHERE fecha_operacion = ?
+                WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) = ?
                   AND UPPER(TRIM(codigo_agente)) = ?
                   AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
             """
         else:
             sql_tcp = """
-                SELECT strftime('%H', fecha_hora) AS hora_str,
+                SELECT COALESCE(
+                           NULLIF(strftime('%H', fecha_hora), ''),
+                           SUBSTR(TRIM(CAST(fecha_hora AS TEXT)), 12, 2)
+                       ) AS hora_str,
+                       CAST(fecha_hora AS TEXT) AS fecha_hora_raw,
                        LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
                        UPPER(TRIM(COALESCE(agente_contraparte, ''))) AS contraparte,
                        TRIM(COALESCE(punto_medida, '')) AS punto,
@@ -439,17 +466,21 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
                        LOWER(TRIM(COALESCE(tipo_oferta, ''))) AS tipo_oferta,
                        COALESCE(mw_predespachados, 0.0) AS mwh
                 FROM fact_contratos_tcp
-                WHERE fecha_operacion = ?
+                WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) = ?
                   AND UPPER(TRIM(codigo_agente)) = ?
                   AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
             """
             sql_top = """
-                SELECT strftime('%H', fecha_hora) AS hora_str,
+                SELECT COALESCE(
+                           NULLIF(strftime('%H', fecha_hora), ''),
+                           SUBSTR(TRIM(CAST(fecha_hora AS TEXT)), 12, 2)
+                       ) AS hora_str,
+                       CAST(fecha_hora AS TEXT) AS fecha_hora_raw,
                        LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
                        COALESCE(precio_exante, 0.0) AS precio,
                        COALESCE(mw_predespachados, 0.0) AS mwh
                 FROM fact_oportunidad_top
-                WHERE fecha_operacion = ?
+                WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) = ?
                   AND UPPER(TRIM(codigo_agente)) = ?
                   AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
             """
@@ -461,7 +492,16 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
         except Exception:
             pass
         df_tcp = pd.DataFrame(
-            columns=["hora_str", "tipo", "contraparte", "punto", "tipo_contrato", "tipo_oferta", "mwh"]
+            columns=[
+                "hora_str",
+                "fecha_hora_raw",
+                "tipo",
+                "contraparte",
+                "punto",
+                "tipo_contrato",
+                "tipo_oferta",
+                "mwh",
+            ]
         )
 
     try:
@@ -471,7 +511,9 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
             conn.rollback()
         except Exception:
             pass
-        df_top = pd.DataFrame(columns=["hora_str", "tipo", "precio", "mwh"])
+        df_top = pd.DataFrame(
+            columns=["hora_str", "fecha_hora_raw", "tipo", "precio", "mwh"]
+        )
 
     contratos_map = {}
     op_compra_mwh = {h: 0.0 for h in horas}
@@ -481,7 +523,9 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
 
     if not df_tcp.empty:
         for _, r in df_tcp.iterrows():
-            hora = _normalizar_hora_hh00(r.get("hora_str"))
+            hora = _normalizar_hora_hh00(r.get("hora_str")) or _normalizar_hora_hh00(
+                r.get("fecha_hora_raw")
+            )
             if hora not in op_compra_mwh:
                 continue
 
@@ -490,7 +534,7 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
             punto = _limpiar_str(r.get("punto")).upper()
             t_cont = _limpiar_str(r.get("tipo_contrato")).upper()
             t_of = _limpiar_str(r.get("tipo_oferta")).lower()
-            mwh = float(r.get("mwh") or 0.0)
+            mwh = _a_float(r.get("mwh"), 0.0)
 
             es_flex = es_enee and tipo == "i" and t_cont == "CNFFF" and t_of == "o.i. flexibilidad"
             if es_flex:
@@ -515,13 +559,15 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
 
     if not df_top.empty:
         for _, r in df_top.iterrows():
-            hora = _normalizar_hora_hh00(r.get("hora_str"))
+            hora = _normalizar_hora_hh00(r.get("hora_str")) or _normalizar_hora_hh00(
+                r.get("fecha_hora_raw")
+            )
             if hora not in op_compra_mwh:
                 continue
 
             tipo = _limpiar_str(r.get("tipo")).lower()
-            mwh = float(r.get("mwh") or 0.0)
-            precio = float(r.get("precio") or 0.0)
+            mwh = _a_float(r.get("mwh"), 0.0)
+            precio = _a_float(r.get("precio"), 0.0)
             monto = mwh * precio
 
             if tipo == "r":
@@ -535,20 +581,23 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
         nodo_asoc = _resolver_nodo_objetivo(item, mapa_asociaciones)
         item["nodo_oferta"] = nodo_asoc
         for h in horas:
-            mwh_h = float(item["valores"].get(h, 0.0) or 0.0)
-            pr_h = _resolver_precio_item(
-                item=item,
-                hora_str=h,
-                fecha_str=fecha_str,
-                precios_contratos=precios_contratos,
-                mapa_ofertas_bd=mapa_ofertas_bd,
-                mapa_asociaciones=mapa_asociaciones,
+            mwh_h = _a_float(item["valores"].get(h, 0.0), 0.0)
+            pr_h = _a_float(
+                _resolver_precio_item(
+                    item=item,
+                    hora_str=h,
+                    fecha_str=fecha_str,
+                    precios_contratos=precios_contratos,
+                    mapa_ofertas_bd=mapa_ofertas_bd,
+                    mapa_asociaciones=mapa_asociaciones,
+                ),
+                0.0,
             )
             item["precios"][h] = pr_h
             item["montos"][h] = mwh_h * pr_h
 
-        tot_m = sum(float(v or 0.0) for v in item["valores"].values())
-        tot_u = sum(float(v or 0.0) for v in item["montos"].values())
+        tot_m = sum(_a_float(v, 0.0) for v in item["valores"].values())
+        tot_u = sum(_a_float(v, 0.0) for v in item["montos"].values())
         item["precio_usd_mwh"] = (tot_u / tot_m) if abs(tot_m) > 1e-9 else 0.0
 
     compras_cont = sorted(
@@ -567,9 +616,9 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
             base = f"Comp. Cont. {idx} ({c_item['contraparte']}" + (
                 f"/{c_item['punto']}" if c_item["punto"] else ""
             ) + ")"
-            mwh_h = float(c_item["valores"].get(h, 0.0) or 0.0)
-            pr_h = float(c_item["precios"].get(h, 0.0) or 0.0)
-            usd_h = float(c_item["montos"].get(h, mwh_h * pr_h) or 0.0)
+            mwh_h = _a_float(c_item["valores"].get(h, 0.0), 0.0)
+            pr_h = _a_float(c_item["precios"].get(h, 0.0), 0.0)
+            usd_h = _a_float(c_item["montos"].get(h, mwh_h * pr_h), 0.0)
             fila[f"{base} (MWh)"] = mwh_h
             fila[f"{base} (US$/MWh)"] = pr_h
             fila[f"{base} (Total US$)"] = usd_h
@@ -578,19 +627,19 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
             base = f"Vent. Cont. {idx} ({v_item['contraparte']}" + (
                 f"/{v_item['punto']}" if v_item["punto"] else ""
             ) + ")"
-            mwh_h = float(v_item["valores"].get(h, 0.0) or 0.0)
-            pr_h = float(v_item["precios"].get(h, 0.0) or 0.0)
-            usd_h = float(v_item["montos"].get(h, mwh_h * pr_h) or 0.0)
+            mwh_h = _a_float(v_item["valores"].get(h, 0.0), 0.0)
+            pr_h = _a_float(v_item["precios"].get(h, 0.0), 0.0)
+            usd_h = _a_float(v_item["montos"].get(h, mwh_h * pr_h), 0.0)
             fila[f"{base} (MWh)"] = mwh_h
             fila[f"{base} (US$/MWh)"] = pr_h
             fila[f"{base} (Total US$)"] = usd_h
 
-        oc_m = op_compra_mwh[h]
-        oc_tot = op_compra_monto[h]
+        oc_m = _a_float(op_compra_mwh[h], 0.0)
+        oc_tot = _a_float(op_compra_monto[h], 0.0)
         oc_u = (oc_tot / oc_m) if oc_m > 1e-9 else 0.0
 
-        ov_m = op_venta_mwh[h]
-        ov_tot = op_venta_monto[h]
+        ov_m = _a_float(op_venta_mwh[h], 0.0)
+        ov_tot = _a_float(op_venta_monto[h], 0.0)
         ov_u = (ov_tot / ov_m) if ov_m > 1e-9 else 0.0
 
         fila["Compra Op. (MWh)"] = oc_m
@@ -819,27 +868,27 @@ def generar_pdf_diario_agente_cnd(
         fila_h = [h]
 
         for idx_c, c_item in enumerate(compras_cont):
-            mwh_c = float(c_item["valores"].get(h, 0.0) or 0.0)
-            pr_c = float(c_item.get("precios", {}).get(h, 0.0) or 0.0)
-            usd_c = float(c_item.get("montos", {}).get(h, mwh_c * pr_c) or 0.0)
+            mwh_c = _a_float(c_item["valores"].get(h, 0.0), 0.0)
+            pr_c = _a_float(c_item.get("precios", {}).get(h, 0.0), 0.0)
+            usd_c = _a_float(c_item.get("montos", {}).get(h, mwh_c * pr_c), 0.0)
             tot_comp_mwh[idx_c] += mwh_c
             tot_comp_usd[idx_c] += usd_c
             fila_h.extend([f"{mwh_c:,.3f}", f"{pr_c:,.2f}", f"{usd_c:,.2f}"])
 
         for idx_v, v_item in enumerate(ventas_cont):
-            mwh_v = float(v_item["valores"].get(h, 0.0) or 0.0)
-            pr_v = float(v_item.get("precios", {}).get(h, 0.0) or 0.0)
-            usd_v = float(v_item.get("montos", {}).get(h, mwh_v * pr_v) or 0.0)
+            mwh_v = _a_float(v_item["valores"].get(h, 0.0), 0.0)
+            pr_v = _a_float(v_item.get("precios", {}).get(h, 0.0), 0.0)
+            usd_v = _a_float(v_item.get("montos", {}).get(h, mwh_v * pr_v), 0.0)
             tot_vent_mwh[idx_v] += mwh_v
             tot_vent_usd[idx_v] += usd_v
             fila_h.extend([f"{mwh_v:,.3f}", f"{pr_v:,.2f}", f"{usd_v:,.2f}"])
 
-        oc_m = float(datos["op_compra_mwh"][h] or 0.0)
-        oc_tot = float(datos["op_compra_monto"][h] or 0.0)
+        oc_m = _a_float(datos["op_compra_mwh"][h], 0.0)
+        oc_tot = _a_float(datos["op_compra_monto"][h], 0.0)
         oc_u = (oc_tot / oc_m) if oc_m > 1e-9 else 0.0
 
-        ov_m = float(datos["op_venta_mwh"][h] or 0.0)
-        ov_tot = float(datos["op_venta_monto"][h] or 0.0)
+        ov_m = _a_float(datos["op_venta_mwh"][h], 0.0)
+        ov_tot = _a_float(datos["op_venta_monto"][h], 0.0)
         ov_u = (ov_tot / ov_m) if ov_m > 1e-9 else 0.0
 
         tot_oc_mwh += oc_m
