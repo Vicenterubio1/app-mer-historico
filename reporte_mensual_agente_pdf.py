@@ -20,7 +20,7 @@ from reportlab.platypus import (
 )
 from reportlab.lib.utils import ImageReader
 
-from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres
+from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres, ESQUEMA_PG
 from catalogo_oficial_mer import DIRECTORIO_AGENTES_MER
 import ofertas_mer as _ofertas_mod
 from potencia_mer import (
@@ -37,6 +37,11 @@ obtener_mapa_asociaciones_ofertas = getattr(
     _ofertas_mod,
     "obtener_mapa_asociaciones_ofertas",
     lambda conn: {},
+)
+expandir_alias_nodo = getattr(
+    _ofertas_mod,
+    "expandir_alias_nodo",
+    lambda nodo, nodos_disponibles=None: [nodo] if nodo else [],
 )
 
 MESES_CORTO_ES = {
@@ -68,6 +73,12 @@ MESES_LARGO_ES = {
     11: "Noviembre",
     12: "Diciembre",
 }
+
+
+def _tbl(conn, nombre_tabla: str) -> str:
+    if es_postgres(conn) and "." not in nombre_tabla:
+        return f"{ESQUEMA_PG}.{nombre_tabla}"
+    return nombre_tabla
 
 
 def _sin_tildes(texto):
@@ -114,7 +125,22 @@ def _variantes_nodo_estricto(codigo):
     con_guion = re.sub(r"[^A-Z0-9]+", "_", c).strip("_")
     if con_guion and con_guion not in variantes:
         variantes.append(con_guion)
+    for tramo in re.split(r"[^A-Z0-9]+", c):
+        if len(tramo) >= 3 and tramo not in variantes:
+            variantes.append(tramo)
     return variantes
+
+
+def _candidatos_nodo_mensual(nodo_objetivo, nodos_disponibles=None):
+    expandidos = expandir_alias_nodo(nodo_objetivo, nodos_disponibles=nodos_disponibles)
+    if not expandidos:
+        expandidos = [nodo_objetivo] if nodo_objetivo else []
+    out = []
+    for nd in expandidos:
+        for var in _variantes_nodo_estricto(nd):
+            if var and var not in out:
+                out.append(var)
+    return out
 
 
 def _resolver_nodo_objetivo(tipo, contraparte, punto, mapa_asociaciones):
@@ -156,7 +182,7 @@ def _asegurar_columnas_mensual(conn):
             )
             cols_tcp = {r[0].lower() for r in cur.fetchall()}
             if "punto_medida" not in cols_tcp:
-                ejecutar_sql(cur, "ALTER TABLE fact_contratos_tcp ADD COLUMN punto_medida TEXT DEFAULT ''")
+                ejecutar_sql(cur, "ALTER TABLE mer.fact_contratos_tcp ADD COLUMN punto_medida TEXT DEFAULT ''")
 
             cur.execute(
                 """
@@ -168,7 +194,7 @@ def _asegurar_columnas_mensual(conn):
             )
             cols_top = {r[0].lower() for r in cur.fetchall()}
             if "precio_exante" not in cols_top:
-                ejecutar_sql(cur, "ALTER TABLE fact_oportunidad_top ADD COLUMN precio_exante REAL DEFAULT 0.0")
+                ejecutar_sql(cur, "ALTER TABLE mer.fact_oportunidad_top ADD COLUMN precio_exante REAL DEFAULT 0.0")
         else:
             cur.execute("PRAGMA table_info(fact_contratos_tcp)")
             cols_tcp = {str(r[1]).lower() for r in cur.fetchall()}
@@ -196,8 +222,9 @@ def _obtener_mapa_agentes(conn):
         for cod, (nom, _) in DIRECTORIO_AGENTES_MER.items()
     }
     try:
+        tbl_ag = _tbl(conn, "dim_catalogo_agentes")
         df_ag = ejecutar_consulta_df(
-            "SELECT codigo_agente, nombre_agente FROM dim_catalogo_agentes",
+            f"SELECT codigo_agente, nombre_agente FROM {tbl_ag}",
             conn,
         )
         for _, r in df_ag.iterrows():
@@ -217,6 +244,7 @@ def _indexar_ofertas_mensual(por_fh_raw, por_h_raw):
     """Indexa ofertas por variante de nodo sin calcular promedios entre nodos distintos."""
     por_fh = {}
     por_h = {}
+    nodos_detectados = set()
 
     if isinstance(por_fh_raw, dict):
         for (nodo, f_op, h_str), pr in por_fh_raw.items():
@@ -225,15 +253,22 @@ def _indexar_ofertas_mensual(por_fh_raw, por_h_raw):
             except Exception:
                 continue
             nodo_u = _sin_tildes(_limpiar_str(nodo)).upper()
+            if nodo_u:
+                nodos_detectados.add(nodo_u)
             f_clean = _limpiar_str(f_op)[:10]
             h_clean = _limpiar_str(h_str)
             if len(h_clean) == 2 and h_clean.isdigit():
                 h_clean = f"{h_clean}:00"
+            h_short = h_clean[:2] if len(h_clean) >= 2 else ""
             for var in _variantes_nodo_estricto(nodo_u):
                 if f_clean and h_clean:
                     por_fh[(var, f_clean, h_clean)] = val
+                    if h_short:
+                        por_fh[(var, f_clean, h_short)] = val
                 if h_clean and (var, h_clean) not in por_h:
                     por_h[(var, h_clean)] = val
+                    if h_short:
+                        por_h[(var, h_short)] = val
 
     if isinstance(por_h_raw, dict):
         for (nodo, h_str), pr in por_h_raw.items():
@@ -242,14 +277,19 @@ def _indexar_ofertas_mensual(por_fh_raw, por_h_raw):
             except Exception:
                 continue
             nodo_u = _sin_tildes(_limpiar_str(nodo)).upper()
+            if nodo_u:
+                nodos_detectados.add(nodo_u)
             h_clean = _limpiar_str(h_str)
             if len(h_clean) == 2 and h_clean.isdigit():
                 h_clean = f"{h_clean}:00"
+            h_short = h_clean[:2] if len(h_clean) >= 2 else ""
             for var in _variantes_nodo_estricto(nodo_u):
                 if h_clean and (var, h_clean) not in por_h:
                     por_h[(var, h_clean)] = val
+                    if h_short:
+                        por_h[(var, h_short)] = val
 
-    return {"por_fh": por_fh, "por_h": por_h}
+    return {"por_fh": por_fh, "por_h": por_h, "nodos": sorted(nodos_detectados)}
 
 
 def _obtener_mapa_precios_ofertas_mensual(conn, f_ini, f_fin):
@@ -275,7 +315,8 @@ def _resolver_precio_registro_mensual(tipo, contraparte, punto, fecha_str, hora_
     h_raw = str(hora_str or "00").replace(":00", "").strip().zfill(2)[:2]
     h_full = f"{h_raw}:00"
     nodo_obj = _resolver_nodo_objetivo(tipo, contraparte, punto, mapa_asociaciones)
-    vars_nodo = _variantes_nodo_estricto(nodo_obj)
+    nodos_bd = mapa_ofertas.get("nodos", []) if isinstance(mapa_ofertas, dict) else []
+    vars_nodo = _candidatos_nodo_mensual(nodo_obj, nodos_disponibles=nodos_bd)
 
     p_fh = mapa_ofertas.get("por_fh") or {}
     p_h = mapa_ofertas.get("por_h") or {}
@@ -403,9 +444,12 @@ def construir_datos_mensuales_agente(conn, anio, mes, codigo_agente):
     mapa_ofertas = _obtener_mapa_precios_ofertas_mensual(conn, f_ini, f_fin)
     mapa_asociaciones = obtener_mapa_asociaciones_ofertas(conn)
 
+    tbl_tcp = _tbl(conn, "fact_contratos_tcp")
+    tbl_top = _tbl(conn, "fact_oportunidad_top")
+
     try:
         df_tcp = ejecutar_consulta_df(
-            """
+            f"""
             SELECT fecha_operacion,
                    fecha_hora,
                    LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
@@ -414,7 +458,7 @@ def construir_datos_mensuales_agente(conn, anio, mes, codigo_agente):
                    UPPER(TRIM(COALESCE(tipo_contrato, ''))) AS tipo_contrato,
                    LOWER(TRIM(COALESCE(tipo_oferta, ''))) AS tipo_oferta,
                    COALESCE(mw_predespachados, 0.0) AS mwh
-            FROM fact_contratos_tcp
+            FROM {tbl_tcp}
             WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) BETWEEN ? AND ?
               AND UPPER(TRIM(codigo_agente)) = ?
               AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
@@ -442,12 +486,12 @@ def construir_datos_mensuales_agente(conn, anio, mes, codigo_agente):
 
     try:
         df_top = ejecutar_consulta_df(
-            """
+            f"""
             SELECT fecha_operacion,
                    LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
                    COALESCE(precio_exante, 0.0) AS precio,
                    COALESCE(mw_predespachados, 0.0) AS mwh
-            FROM fact_oportunidad_top
+            FROM {tbl_top}
             WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) BETWEEN ? AND ?
               AND UPPER(TRIM(codigo_agente)) = ?
               AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
