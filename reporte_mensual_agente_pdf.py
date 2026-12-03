@@ -43,6 +43,11 @@ expandir_alias_nodo = getattr(
     "expandir_alias_nodo",
     lambda nodo, nodos_disponibles=None: [nodo] if nodo else [],
 )
+canonizar_nodo_oferta = getattr(
+    _ofertas_mod,
+    "canonizar_nodo_oferta",
+    lambda nodo: str(nodo or "").upper().strip(),
+)
 
 MESES_CORTO_ES = {
     1: "Ene",
@@ -107,10 +112,16 @@ def _normalizar_hora_corta(val):
     if m:
         h = int(m.group(1))
         if h == 24:
-            h = 23
+            h = 0
         if 0 <= h <= 23:
             return f"{h:02d}"
     return "00"
+
+
+def _claves_hora(val):
+    """Genera las tres variantes de hora ('HH', 'HH:00', 'HH:00:00') para cruce seguro."""
+    h_raw = _normalizar_hora_corta(val)
+    return (h_raw, f"{h_raw}:00", f"{h_raw}:00:00")
 
 
 def _variantes_nodo_estricto(codigo):
@@ -119,6 +130,9 @@ def _variantes_nodo_estricto(codigo):
     if not c:
         return []
     variantes = [c]
+    can = _sin_tildes(_limpiar_str(canonizar_nodo_oferta(c))).upper()
+    if can and can not in variantes:
+        variantes.append(can)
     sin_sep = re.sub(r"[^A-Z0-9]", "", c)
     if sin_sep and sin_sep not in variantes:
         variantes.append(sin_sep)
@@ -132,11 +146,13 @@ def _variantes_nodo_estricto(codigo):
 
 
 def _candidatos_nodo_mensual(nodo_objetivo, nodos_disponibles=None):
+    can = canonizar_nodo_oferta(nodo_objetivo)
     expandidos = expandir_alias_nodo(nodo_objetivo, nodos_disponibles=nodos_disponibles)
-    if not expandidos:
-        expandidos = [nodo_objetivo] if nodo_objetivo else []
+    base_lista = [can, nodo_objetivo] + (list(expandidos) if expandidos else [])
     out = []
-    for nd in expandidos:
+    for nd in base_lista:
+        if not nd:
+            continue
         for var in _variantes_nodo_estricto(nd):
             if var and var not in out:
                 out.append(var)
@@ -159,7 +175,7 @@ def _resolver_nodo_objetivo(tipo, contraparte, punto, mapa_asociaciones):
         for k in candidatos:
             if k and k in mapa_asociaciones and mapa_asociaciones[k]:
                 return _sin_tildes(_limpiar_str(mapa_asociaciones[k])).upper()
-    return pto
+    return canonizar_nodo_oferta(pto) or pto
 
 
 def _asegurar_columnas_mensual(conn):
@@ -241,7 +257,7 @@ def _obtener_mapa_agentes(conn):
 
 
 def _indexar_ofertas_mensual(por_fh_raw, por_h_raw):
-    """Indexa ofertas por variante de nodo sin calcular promedios entre nodos distintos."""
+    """Indexa ofertas por variante de nodo y formato horario ('HH', 'HH:00', 'HH:00:00')."""
     por_fh = {}
     por_h = {}
     nodos_detectados = set()
@@ -256,19 +272,13 @@ def _indexar_ofertas_mensual(por_fh_raw, por_h_raw):
             if nodo_u:
                 nodos_detectados.add(nodo_u)
             f_clean = _limpiar_str(f_op)[:10]
-            h_clean = _limpiar_str(h_str)
-            if len(h_clean) == 2 and h_clean.isdigit():
-                h_clean = f"{h_clean}:00"
-            h_short = h_clean[:2] if len(h_clean) >= 2 else ""
+            horas_k = _claves_hora(h_str)
             for var in _variantes_nodo_estricto(nodo_u):
-                if f_clean and h_clean:
-                    por_fh[(var, f_clean, h_clean)] = val
-                    if h_short:
-                        por_fh[(var, f_clean, h_short)] = val
-                if h_clean and (var, h_clean) not in por_h:
-                    por_h[(var, h_clean)] = val
-                    if h_short:
-                        por_h[(var, h_short)] = val
+                for hk in horas_k:
+                    if f_clean:
+                        por_fh[(var, f_clean, hk)] = val
+                    if (var, hk) not in por_h:
+                        por_h[(var, hk)] = val
 
     if isinstance(por_h_raw, dict):
         for (nodo, h_str), pr in por_h_raw.items():
@@ -279,15 +289,11 @@ def _indexar_ofertas_mensual(por_fh_raw, por_h_raw):
             nodo_u = _sin_tildes(_limpiar_str(nodo)).upper()
             if nodo_u:
                 nodos_detectados.add(nodo_u)
-            h_clean = _limpiar_str(h_str)
-            if len(h_clean) == 2 and h_clean.isdigit():
-                h_clean = f"{h_clean}:00"
-            h_short = h_clean[:2] if len(h_clean) >= 2 else ""
+            horas_k = _claves_hora(h_str)
             for var in _variantes_nodo_estricto(nodo_u):
-                if h_clean and (var, h_clean) not in por_h:
-                    por_h[(var, h_clean)] = val
-                    if h_short:
-                        por_h[(var, h_short)] = val
+                for hk in horas_k:
+                    if (var, hk) not in por_h:
+                        por_h[(var, hk)] = val
 
     return {"por_fh": por_fh, "por_h": por_h, "nodos": sorted(nodos_detectados)}
 
@@ -312,25 +318,26 @@ def _obtener_mapa_precios_ofertas_mensual(conn, f_ini, f_fin):
 
 def _resolver_precio_registro_mensual(tipo, contraparte, punto, fecha_str, hora_str, mapa_ofertas, mapa_asociaciones):
     """Resuelve el precio en US$/MWh para un registro diario/horario usando el nodo asociado."""
-    h_raw = str(hora_str or "00").replace(":00", "").strip().zfill(2)[:2]
-    h_full = f"{h_raw}:00"
+    horas_k = _claves_hora(hora_str)
     nodo_obj = _resolver_nodo_objetivo(tipo, contraparte, punto, mapa_asociaciones)
     nodos_bd = mapa_ofertas.get("nodos", []) if isinstance(mapa_ofertas, dict) else []
     vars_nodo = _candidatos_nodo_mensual(nodo_obj, nodos_disponibles=nodos_bd)
+    for extra in _candidatos_nodo_mensual(punto, nodos_disponibles=nodos_bd):
+        if extra not in vars_nodo:
+            vars_nodo.append(extra)
 
     p_fh = mapa_ofertas.get("por_fh") or {}
     p_h = mapa_ofertas.get("por_h") or {}
 
     for v in vars_nodo:
-        if fecha_str and h_raw and (v, fecha_str, h_full) in p_fh:
-            return float(p_fh[(v, fecha_str, h_full)] or 0.0)
-        if fecha_str and h_raw and (v, fecha_str, h_raw) in p_fh:
-            return float(p_fh[(v, fecha_str, h_raw)] or 0.0)
+        if fecha_str:
+            for hk in horas_k:
+                if (v, fecha_str, hk) in p_fh:
+                    return float(p_fh[(v, fecha_str, hk)] or 0.0)
     for v in vars_nodo:
-        if h_raw and (v, h_full) in p_h:
-            return float(p_h[(v, h_full)] or 0.0)
-        if h_raw and (v, h_raw) in p_h:
-            return float(p_h[(v, h_raw)] or 0.0)
+        for hk in horas_k:
+            if (v, hk) in p_h:
+                return float(p_h[(v, hk)] or 0.0)
 
     return 0.0
 
