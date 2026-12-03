@@ -413,10 +413,11 @@ def parsear_hoja_rtr(xl, fecha_op):
 
 def _insertar_df_en_tabla(cur, tabla, df):
     if df.empty:
-        return
+        return 0
     cols = list(df.columns)
     filas = [tuple(None if pd.isna(x) else x for x in r) for r in df[cols].to_numpy()]
     insertar_lote(cur, tabla, cols, filas)
+    return len(filas)
 
 
 def _asegurar_reduccion_cargada(conn, cur, xl, fecha_op, osom, pais):
@@ -454,154 +455,181 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
 
     hash_actual = calcular_hash_bytes(contenido_bytes)
     cur = conn.cursor()
-    ejecutar_sql(
-        cur,
-        """
-        SELECT archivo_origen, hash_archivo, fecha_publicacion_eor
-        FROM dim_archivos_cargados
-        WHERE fecha_operacion = ? AND codigo_osom = ?
-        """,
-        (fecha_op, osom),
-    )
-    existente = cur.fetchone()
-
-    xl = None
-    df_tcp_pre = None
-
-    if existente:
-        arch_prev, hash_prev, ts_prev = existente
-        if hash_prev == hash_actual:
-            ejecutar_sql(
-                cur,
-                """
-                SELECT COUNT(*) FROM fact_contratos_tcp
-                WHERE fecha_operacion = ? AND pais = ?
-                  AND COALESCE(TRIM(tipo_oferta), '') != ''
-                  AND COALESCE(TRIM(punto_medida_contraparte), '') != ''
-                """,
-                (fecha_op, pais),
-            )
-            tiene_cols = (cur.fetchone()[0] or 0) > 0
-            if tiene_cols:
-                xl_chk = pd.ExcelFile(io.BytesIO(contenido_bytes))
-                _asegurar_reduccion_cargada(conn, cur, xl_chk, fecha_op, osom, pais)
-                print(f"[SKIP] {nombre_excel} (idéntico al ya cargado)")
-                cur.close()
-                return
-            xl = pd.ExcelFile(io.BytesIO(contenido_bytes))
-            df_tcp_pre = parsear_hoja_tcp(xl, fecha_op, pais)
-            if df_tcp_pre.empty or (
-                (df_tcp_pre["tipo_oferta"].str.strip() == "").all()
-                and (df_tcp_pre["punto_medida_contraparte"].str.strip() == "").all()
-            ):
-                _asegurar_reduccion_cargada(conn, cur, xl, fecha_op, osom, pais)
-                print(f"[SKIP] {nombre_excel} (idéntico al ya cargado)")
-                cur.close()
-                return
-            print(f"[UPDATE - Puntos Medida / Tipo Oferta] Completando columnas en {fecha_op} {pais} ({osom})...")
-        elif ts_prev and ts_publicacion_eor and ts_publicacion_eor < ts_prev:
-            print(f"[SKIP - Versión antigua] {nombre_excel} ({ts_publicacion_eor}) es anterior a {arch_prev} ({ts_prev})")
-            cur.close()
-            return
-        else:
-            print(f"[UPDATE] Actualizando {fecha_op} {pais} ({osom}) con versión más reciente ({ts_publicacion_eor})...")
-    else:
-        print(f"[NUEVO] Cargando {fecha_op} {pais} ({osom}) - Publicación EOR: {ts_publicacion_eor}")
-
-    if xl is None:
-        xl = pd.ExcelFile(io.BytesIO(contenido_bytes))
-
-    df_pex = parsear_hoja_pexante(xl, fecha_op)
-    df_tcp = df_tcp_pre if df_tcp_pre is not None else parsear_hoja_tcp(xl, fecha_op, pais)
-    df_top = parsear_hoja_top(xl, fecha_op, pais)
-    df_rtr = parsear_hoja_rtr(xl, fecha_op)
-
-    ejecutar_sql(cur, "DELETE FROM fact_contratos_tcp WHERE fecha_operacion = ? AND pais = ?", (fecha_op, pais))
-    ejecutar_sql(cur, "DELETE FROM fact_oportunidad_top WHERE fecha_operacion = ? AND pais = ?", (fecha_op, pais))
-
-    if not df_pex.empty:
-        df_pex = df_pex.drop_duplicates(subset=["fecha_operacion", "fecha_hora", "codigo_nodo"], keep="last")
-        nodos_unicos = df_pex["codigo_nodo"].unique().tolist()
-        if nodos_unicos:
-            placeholders = ", ".join(["?"] * len(nodos_unicos))
-            ejecutar_sql(
-                cur,
-                f"DELETE FROM fact_precios_exante WHERE fecha_operacion = ? AND codigo_nodo IN ({placeholders})",
-                [fecha_op] + nodos_unicos,
-            )
-        _insertar_df_en_tabla(cur, "fact_precios_exante", df_pex)
-
-    if not df_tcp.empty:
-        _insertar_df_en_tabla(cur, "fact_contratos_tcp", df_tcp)
-
-    if not df_top.empty:
-        _insertar_df_en_tabla(cur, "fact_oportunidad_top", df_top)
-
-    if not df_rtr.empty:
-        ejecutar_sql(cur, "DELETE FROM fact_flujos_rtr WHERE fecha_operacion = ?", (fecha_op,))
-        _insertar_df_en_tabla(cur, "fact_flujos_rtr", df_rtr)
-
     try:
-        n_red = parsear_y_guardar_reduccion_contratos(
-            conn=conn,
-            xl_file=xl,
-            fecha_operacion=fecha_op,
-            codigo_osom=osom,
-            pais=pais,
+        ejecutar_sql(
+            cur,
+            """
+            SELECT archivo_origen, hash_archivo, fecha_publicacion_eor
+            FROM dim_archivos_cargados
+            WHERE fecha_operacion = ? AND codigo_osom = ?
+            """,
+            (fecha_op, osom),
         )
-        if n_red > 0:
-            print(f"   -> REDUCCION-CONTRATOS: {n_red} registro(s) guardados para {fecha_op} ({osom})")
-    except Exception as e_red:
-        print(f"   -> Aviso REDUCCION-CONTRATOS ({fecha_op} {osom}): {e_red}")
+        existente = cur.fetchone()
 
-    ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    nombre_osom = MAPA_OSOM_NOMBRE.get(osom, osom)
-    ejecutar_sql(
-        cur,
-        """
-        INSERT INTO dim_archivos_cargados (
-            fecha_operacion, codigo_osom, pais, nombre_osom, archivo_origen,
-            timestamp_version, fecha_carga, fecha_publicacion_eor, hash_archivo
+        xl = None
+        df_tcp_pre = None
+
+        if existente:
+            arch_prev, hash_prev, ts_prev = existente
+            if hash_prev == hash_actual:
+                ejecutar_sql(
+                    cur,
+                    """
+                    SELECT COUNT(*) FROM fact_contratos_tcp
+                    WHERE fecha_operacion = ? AND pais = ?
+                      AND COALESCE(TRIM(tipo_oferta), '') != ''
+                      AND COALESCE(TRIM(punto_medida_contraparte), '') != ''
+                    """,
+                    (fecha_op, pais),
+                )
+                tiene_cols = (cur.fetchone()[0] or 0) > 0
+                if tiene_cols:
+                    xl_chk = pd.ExcelFile(io.BytesIO(contenido_bytes))
+                    _asegurar_reduccion_cargada(conn, cur, xl_chk, fecha_op, osom, pais)
+                    conn.commit()
+                    print(f"[SKIP] {nombre_excel} (idéntico al ya cargado)")
+                    return
+                xl = pd.ExcelFile(io.BytesIO(contenido_bytes))
+                df_tcp_pre = parsear_hoja_tcp(xl, fecha_op, pais)
+                if df_tcp_pre.empty or (
+                    (df_tcp_pre["tipo_oferta"].str.strip() == "").all()
+                    and (df_tcp_pre["punto_medida_contraparte"].str.strip() == "").all()
+                ):
+                    _asegurar_reduccion_cargada(conn, cur, xl, fecha_op, osom, pais)
+                    conn.commit()
+                    print(f"[SKIP] {nombre_excel} (idéntico al ya cargado)")
+                    return
+                print(f"[UPDATE - Puntos Medida / Tipo Oferta] Completando columnas en {fecha_op} {pais} ({osom})...")
+            elif ts_prev and ts_publicacion_eor and ts_publicacion_eor < ts_prev:
+                print(f"[SKIP - Versión antigua] {nombre_excel} ({ts_publicacion_eor}) es anterior a {arch_prev} ({ts_prev})")
+                return
+            else:
+                print(f"[UPDATE] Actualizando {fecha_op} {pais} ({osom}) con versión más reciente ({ts_publicacion_eor})...")
+        else:
+            print(f"[NUEVO] Cargando {fecha_op} {pais} ({osom}) - Publicación EOR: {ts_publicacion_eor}")
+
+        if xl is None:
+            xl = pd.ExcelFile(io.BytesIO(contenido_bytes))
+
+        df_pex = parsear_hoja_pexante(xl, fecha_op)
+        df_tcp = df_tcp_pre if df_tcp_pre is not None else parsear_hoja_tcp(xl, fecha_op, pais)
+        df_top = parsear_hoja_top(xl, fecha_op, pais)
+        df_rtr = parsear_hoja_rtr(xl, fecha_op)
+
+        ejecutar_sql(cur, "DELETE FROM fact_contratos_tcp WHERE fecha_operacion = ? AND pais = ?", (fecha_op, pais))
+        ejecutar_sql(cur, "DELETE FROM fact_oportunidad_top WHERE fecha_operacion = ? AND pais = ?", (fecha_op, pais))
+
+        n_pex = 0
+        if not df_pex.empty:
+            df_pex = df_pex.drop_duplicates(subset=["fecha_operacion", "fecha_hora", "codigo_nodo"], keep="last")
+            nodos_unicos = df_pex["codigo_nodo"].unique().tolist()
+            if nodos_unicos:
+                placeholders = ", ".join(["?"] * len(nodos_unicos))
+                ejecutar_sql(
+                    cur,
+                    f"DELETE FROM fact_precios_exante WHERE fecha_operacion = ? AND codigo_nodo IN ({placeholders})",
+                    [fecha_op] + nodos_unicos,
+                )
+            n_pex = _insertar_df_en_tabla(cur, "fact_precios_exante", df_pex)
+
+        n_tcp = _insertar_df_en_tabla(cur, "fact_contratos_tcp", df_tcp) if not df_tcp.empty else 0
+        n_top = _insertar_df_en_tabla(cur, "fact_oportunidad_top", df_top) if not df_top.empty else 0
+
+        n_rtr = 0
+        if not df_rtr.empty:
+            ejecutar_sql(cur, "DELETE FROM fact_flujos_rtr WHERE fecha_operacion = ?", (fecha_op,))
+            n_rtr = _insertar_df_en_tabla(cur, "fact_flujos_rtr", df_rtr)
+
+        print(f"   -> Filas guardadas: PEX={n_pex}, TCP={n_tcp}, TOP={n_top}, RTR={n_rtr}")
+
+        try:
+            n_red = parsear_y_guardar_reduccion_contratos(
+                conn=conn,
+                xl_file=xl,
+                fecha_operacion=fecha_op,
+                codigo_osom=osom,
+                pais=pais,
+            )
+            if n_red > 0:
+                print(f"   -> REDUCCION-CONTRATOS: {n_red} registro(s) guardados para {fecha_op} ({osom})")
+        except Exception as e_red:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            print(f"   -> Aviso REDUCCION-CONTRATOS ({fecha_op} {osom}): {e_red}")
+
+        ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        nombre_osom = MAPA_OSOM_NOMBRE.get(osom, osom)
+        ejecutar_sql(
+            cur,
+            """
+            INSERT INTO dim_archivos_cargados (
+                fecha_operacion, codigo_osom, pais, nombre_osom, archivo_origen,
+                timestamp_version, fecha_carga, fecha_publicacion_eor, hash_archivo
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(fecha_operacion, codigo_osom) DO UPDATE SET
+                nombre_osom = excluded.nombre_osom,
+                archivo_origen = excluded.archivo_origen,
+                timestamp_version = excluded.timestamp_version,
+                fecha_carga = excluded.fecha_carga,
+                fecha_publicacion_eor = excluded.fecha_publicacion_eor,
+                hash_archivo = excluded.hash_archivo
+            """,
+            (fecha_op, osom, pais, nombre_osom, nombre_excel, ts_publicacion_eor, ahora, ts_publicacion_eor, hash_actual),
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(fecha_operacion, codigo_osom) DO UPDATE SET
-            nombre_osom = excluded.nombre_osom,
-            archivo_origen = excluded.archivo_origen,
-            timestamp_version = excluded.timestamp_version,
-            fecha_carga = excluded.fecha_carga,
-            fecha_publicacion_eor = excluded.fecha_publicacion_eor,
-            hash_archivo = excluded.hash_archivo
-        """,
-        (fecha_op, osom, pais, nombre_osom, nombre_excel, ts_publicacion_eor, ahora, ts_publicacion_eor, hash_actual),
-    )
 
-    conn.commit()
-    cur.close()
+        conn.commit()
+    except Exception as e_proc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print(f"[ERROR PROCESANDO] {nombre_excel}: {e_proc}")
+    finally:
+        cur.close()
 
 
 def procesar_carpeta(ruta_carpeta="."):
     conn = obtener_conexion()
-    inicializar_bd(conn)
+    try:
+        inicializar_bd(conn)
 
-    archivos_zip = sorted([
-        os.path.join(ruta_carpeta, f)
-        for f in os.listdir(ruta_carpeta)
-        if f.lower().endswith(".zip") and "PUB004" in f.upper()
-    ])
+        archivos_zip = sorted([
+            os.path.join(ruta_carpeta, f)
+            for f in os.listdir(ruta_carpeta)
+            if f.lower().endswith(".zip") and "PUB004" in f.upper()
+        ])
 
-    for ruta_zip in archivos_zip:
-        try:
-            with zipfile.ZipFile(ruta_zip, "r") as zf:
-                for info in zf.infolist():
-                    if info.filename.lower().endswith(".xlsx") and not info.filename.startswith("__MACOSX"):
+        if not archivos_zip:
+            print(f"[INFO] No se encontraron ZIPs PUB004 en {ruta_carpeta}")
+            return
+
+        for ruta_zip in archivos_zip:
+            try:
+                with zipfile.ZipFile(ruta_zip, "r") as zf:
+                    xlsx_entries = [
+                        info for info in zf.infolist()
+                        if info.filename.lower().endswith(".xlsx") and not info.filename.startswith("__MACOSX")
+                    ]
+                    if not xlsx_entries:
+                        print(f"[AVISO] El ZIP {os.path.basename(ruta_zip)} no contiene archivos .xlsx")
+                        continue
+                    for info in xlsx_entries:
                         nombre_interno = os.path.basename(info.filename)
                         ts_eor = obtener_timestamp_real_eor(info, nombre_interno)
                         contenido = zf.read(info.filename)
                         procesar_excel_en_memoria(conn, nombre_interno, contenido, ts_eor)
-        except Exception as e:
-            print(f"[ERROR] No se pudo procesar {ruta_zip}: {e}")
-
-    conn.close()
+            except Exception as e:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print(f"[ERROR] No se pudo procesar {ruta_zip}: {e}")
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":
