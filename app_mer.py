@@ -27,6 +27,7 @@ from potencia_mer import (
     TARIFA_POTENCIA_6GPANAM,
     asegurar_tablas_potencia,
     calcular_potencia_mensual_bd,
+    sincronizar_reducciones_desde_zip_o_carpeta,
 )
 from consultar_mer import (
     exportar_reporte_mer,
@@ -3230,9 +3231,9 @@ if es_admin and tab_ingesta is not None:
         st.subheader("Cargar Predespachos Regionales (PUB004-*.zip)")
         st.markdown("""
         Arrastra aquí los archivos `.zip` descargados del EOR (máx. 25 MB por archivo). El sistema detectará automáticamente:
-        - **Nuevos días operativos** (`[NUEVO]`)
-        - **Modificaciones o redespachos** publicados más tarde (`[UPDATE]`), reemplazando las versiones obsoletas.
-        - **Archivos ya existentes o más antiguos** (`[SKIP]`), omitiéndolos para proteger las versiones vigentes.
+- **Nuevos días operativos** (`[NUEVO]`)
+- **Modificaciones o redespachos** publicados más tarde (`[UPDATE]`), reemplazando las versiones obsoletas.
+- **Archivos ya existentes o más antiguos** (`[SKIP]`), omitiéndolos para proteger las versiones vigentes.
         """)
 
         archivos_subidos = st.file_uploader(
@@ -3264,9 +3265,30 @@ if es_admin and tab_ingesta is not None:
                             with contextlib.redirect_stdout(log_buffer):
                                 procesar_carpeta(tmpdir)
 
+                                c_red = obtener_conexion()
+                                try:
+                                    asegurar_esquema(c_red)
+                                    asegurar_tablas_potencia(c_red)
+                                    res_red = sincronizar_reducciones_desde_zip_o_carpeta(c_red, tmpdir)
+                                    print(f"[REDUCCIONES] Sincronizadas: {res_red}")
+                                except Exception as e_red:
+                                    try:
+                                        c_red.rollback()
+                                    except Exception:
+                                        pass
+                                    print(f"[ERROR REDUCCIONES] {e_red}")
+                                finally:
+                                    c_red.close()
+
                         c_sync = obtener_conexion()
-                        inicializar_y_sincronizar_catalogo(c_sync)
-                        c_sync.close()
+                        try:
+                            try:
+                                c_sync.rollback()
+                            except Exception:
+                                pass
+                            inicializar_y_sincronizar_catalogo(c_sync)
+                        finally:
+                            c_sync.close()
 
                     st.cache_data.clear()
                     st.session_state["ultimo_log_ingesta"] = log_buffer.getvalue().strip()
