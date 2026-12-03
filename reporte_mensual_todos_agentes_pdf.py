@@ -16,7 +16,7 @@ from reportlab.platypus import (
     Spacer,
 )
 
-from db_mer import ejecutar_consulta_df
+from db_mer import ejecutar_consulta_df, es_postgres, ESQUEMA_PG
 from potencia_mer import (
     TARIFA_POTENCIA_6GPANAM,
     calcular_potencia_mensual_bd,
@@ -30,6 +30,12 @@ from reporte_diario_agente_pdf import (
 )
 
 
+def _tbl(conn, nombre_tabla: str) -> str:
+    if es_postgres(conn) and "." not in nombre_tabla:
+        return f"{ESQUEMA_PG}.{nombre_tabla}"
+    return nombre_tabla
+
+
 def _obtener_codigos_agentes_nacionales(conn, anio, mes, pais_prefijo="3"):
     """Obtiene los códigos de agentes nacionales (por defecto '3' = HN) presentes en el mes o en catálogo."""
     anio_int = int(anio)
@@ -38,17 +44,21 @@ def _obtener_codigos_agentes_nacionales(conn, anio, mes, pais_prefijo="3"):
     f_ini = f"{anio_int:04d}-{mes_int:02d}-01"
     f_fin = f"{anio_int:04d}-{mes_int:02d}-{ultimo_dia:02d}"
 
+    tbl_tcp = _tbl(conn, "fact_contratos_tcp")
+    tbl_top = _tbl(conn, "fact_oportunidad_top")
+    tbl_nac = _tbl(conn, "dim_agentes_nacionales")
+
     codigos = set()
     try:
         df_bd = ejecutar_consulta_df(
-            """
+            f"""
             SELECT DISTINCT UPPER(TRIM(codigo_agente)) AS cod
-            FROM fact_contratos_tcp
+            FROM {tbl_tcp}
             WHERE fecha_operacion BETWEEN ? AND ?
               AND TRIM(COALESCE(codigo_agente, '')) != ''
             UNION
             SELECT DISTINCT UPPER(TRIM(codigo_agente)) AS cod
-            FROM fact_oportunidad_top
+            FROM {tbl_top}
             WHERE fecha_operacion BETWEEN ? AND ?
               AND TRIM(COALESCE(codigo_agente, '')) != ''
             """,
@@ -60,13 +70,16 @@ def _obtener_codigos_agentes_nacionales(conn, anio, mes, pais_prefijo="3"):
             if limpio and (not pais_prefijo or limpio.startswith(pais_prefijo)):
                 codigos.add(limpio)
     except Exception:
-        pass
+        try:
+            conn.rollback()
+        except Exception:
+            pass
 
     try:
         df_nac = ejecutar_consulta_df(
-            """
+            f"""
             SELECT UPPER(TRIM(codigo_agente)) AS cod
-            FROM dim_agentes_nacionales
+            FROM {tbl_nac}
             WHERE COALESCE(activo, 1) = 1
             """,
             conn,
@@ -76,7 +89,10 @@ def _obtener_codigos_agentes_nacionales(conn, anio, mes, pais_prefijo="3"):
             if limpio and (not pais_prefijo or limpio.startswith(pais_prefijo)):
                 codigos.add(limpio)
     except Exception:
-        pass
+        try:
+            conn.rollback()
+        except Exception:
+            pass
 
     if not codigos and pais_prefijo == "3":
         codigos.update(["3DENEE", "3GENEE"])
@@ -90,17 +106,56 @@ def _calcular_potencia_nodo(conn, anio, mes, codigo_nodo, mw_base=0.0, horas_dis
     Calcula automáticamente el cargo por potencia del mes desde BD (fact_potencia_horaria_mer).
     Si se pasa `horas_disponibles` explícitamente, respeta ese override manual.
     """
-    info_bd = calcular_potencia_mensual_bd(
-        conn=conn,
-        anio=anio,
-        mes=mes,
-        codigo_nodo=codigo_nodo,
-        mw_base_default=mw_base,
-        tarifa_default=TARIFA_POTENCIA_6GPANAM,
-    )
-    mw_b = info_bd["mw_base"]
-    tarifa = info_bd["tarifa"]
-    horas_tot = info_bd["horas_totales"]
+    mw_b_fallback = float(mw_base or 0.0)
+    tarifa_fallback = float(TARIFA_POTENCIA_6GPANAM or 8780.0)
+    horas_tot_fallback = float(calendar.monthrange(int(anio), int(mes))[1] * 24)
+
+    info_bd = None
+    try:
+        info_bd = calcular_potencia_mensual_bd(
+            conn=conn,
+            anio=int(anio),
+            mes=int(mes),
+            codigo_nodo=codigo_nodo,
+            mw_base_default=mw_b_fallback,
+            tarifa_default=tarifa_fallback,
+        )
+    except TypeError:
+        try:
+            info_bd = calcular_potencia_mensual_bd(
+                conn, int(anio), int(mes), codigo_nodo, mw_b_fallback, tarifa_fallback
+            )
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            info_bd = None
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        info_bd = None
+
+    if isinstance(info_bd, dict):
+        mw_b = float(info_bd.get("mw_base", mw_b_fallback) or mw_b_fallback)
+        tarifa = float(info_bd.get("tarifa", tarifa_fallback) or tarifa_fallback)
+        horas_tot = float(info_bd.get("horas_totales", horas_tot_fallback) or horas_tot_fallback)
+        mw_pagar_bd = float(info_bd.get("mw_pagar", mw_b) or 0.0)
+        total_usd_bd = float(info_bd.get("total_usd", mw_pagar_bd * tarifa) or 0.0)
+    elif isinstance(info_bd, (tuple, list)) and len(info_bd) >= 3:
+        mw_pagar_bd = float(info_bd[0] or 0.0)
+        tarifa = float(info_bd[1] or tarifa_fallback)
+        total_usd_bd = float(info_bd[2] or 0.0)
+        mw_b = mw_b_fallback
+        horas_tot = horas_tot_fallback
+    else:
+        mw_b = mw_b_fallback
+        tarifa = tarifa_fallback
+        horas_tot = horas_tot_fallback
+        mw_pagar_bd = mw_b
+        total_usd_bd = mw_pagar_bd * tarifa
 
     if horas_disponibles is not None:
         horas_disp = max(0.0, min(float(horas_disponibles), horas_tot))
@@ -109,7 +164,7 @@ def _calcular_potencia_nodo(conn, anio, mes, codigo_nodo, mw_base=0.0, horas_dis
         total_usd = mw_pagar * tarifa
         return mw_pagar, tarifa, total_usd
 
-    return info_bd["mw_pagar"], tarifa, info_bd["total_usd"]
+    return mw_pagar_bd, tarifa, total_usd_bd
 
 
 def construir_datos_mensuales_todos_agentes(conn, anio, mes, agentes=None, pais_prefijo="3"):
@@ -138,6 +193,8 @@ def construir_datos_mensuales_todos_agentes(conn, anio, mes, agentes=None, pais_
 
     placeholders = ", ".join(["?"] * len(lista_ag))
     params_base = [f_ini, f_fin] + lista_ag
+    tbl_tcp = _tbl(conn, "fact_contratos_tcp")
+    tbl_top = _tbl(conn, "fact_oportunidad_top")
 
     try:
         df_tcp = ejecutar_consulta_df(
@@ -148,7 +205,7 @@ def construir_datos_mensuales_todos_agentes(conn, anio, mes, agentes=None, pais_
                    UPPER(TRIM(COALESCE(tipo_contrato, ''))) AS tipo_contrato,
                    LOWER(TRIM(COALESCE(tipo_oferta, ''))) AS tipo_oferta,
                    COALESCE(mw_predespachados, 0.0) AS mwh
-            FROM fact_contratos_tcp
+            FROM {tbl_tcp}
             WHERE fecha_operacion BETWEEN ? AND ?
               AND UPPER(TRIM(codigo_agente)) IN ({placeholders})
               AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
@@ -157,6 +214,10 @@ def construir_datos_mensuales_todos_agentes(conn, anio, mes, agentes=None, pais_
             params=params_base,
         )
     except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         df_tcp = pd.DataFrame(columns=["fecha", "agente", "tipo", "tipo_contrato", "tipo_oferta", "mwh"])
 
     try:
@@ -167,7 +228,7 @@ def construir_datos_mensuales_todos_agentes(conn, anio, mes, agentes=None, pais_
                    LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
                    COALESCE(precio_exante, 0.0) AS precio,
                    COALESCE(mw_predespachados, 0.0) AS mwh
-            FROM fact_oportunidad_top
+            FROM {tbl_top}
             WHERE fecha_operacion BETWEEN ? AND ?
               AND UPPER(TRIM(codigo_agente)) IN ({placeholders})
               AND ABS(COALESCE(mw_predespachados, 0.0)) > 1e-9
@@ -176,6 +237,10 @@ def construir_datos_mensuales_todos_agentes(conn, anio, mes, agentes=None, pais_
             params=params_base,
         )
     except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         df_top = pd.DataFrame(columns=["fecha", "agente", "tipo", "precio", "mwh"])
 
     resumen_agentes = {}
