@@ -4,6 +4,7 @@ import re
 import zipfile
 import hashlib
 from datetime import datetime
+import numpy as np
 import pandas as pd
 
 from db_mer import (
@@ -45,12 +46,32 @@ PREFIJO_PAIS = {
 
 
 def limpiar_codigo(val):
-    if pd.isna(val):
+    if val is None or pd.isna(val):
         return ""
     s = str(val).strip()
+    if s.lower() in ("nan", "none", "null", "<na>"):
+        return ""
     if s.endswith(".0"):
         s = s[:-2]
     return s
+
+
+def _valor_limpio_sql(val):
+    if val is None:
+        return None
+    try:
+        if pd.isna(val):
+            return None
+    except Exception:
+        pass
+    if isinstance(val, (np.floating, float)):
+        fval = float(val)
+        return None if (np.isnan(fval) or np.isinf(fval)) else fval
+    if isinstance(val, (np.integer, int)):
+        return int(val)
+    if isinstance(val, (np.bool_, bool)):
+        return bool(val)
+    return str(val)
 
 
 def calcular_hash_bytes(data_bytes):
@@ -70,6 +91,10 @@ def _asegurar_sp_cursor(conn, cur):
 
 def asegurar_columnas_extra(conn):
     """Agrega tipo_oferta y punto_medida_contraparte a fact_contratos_tcp si aún no existen."""
+    try:
+        conn.rollback()
+    except Exception:
+        pass
     cur = conn.cursor()
     try:
         if es_postgres(conn):
@@ -85,7 +110,10 @@ def asegurar_columnas_extra(conn):
                 cur.execute("ALTER TABLE fact_contratos_tcp ADD COLUMN punto_medida_contraparte TEXT DEFAULT '';")
         conn.commit()
     except Exception:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception:
+            pass
     finally:
         cur.close()
 
@@ -159,7 +187,7 @@ def detectar_fila_encabezado(df_raw, palabras_clave):
 
 
 def normalizar_hora(val):
-    if pd.isna(val):
+    if val is None or pd.isna(val):
         return None
     s = str(val).strip()
     if s.endswith(".0"):
@@ -430,7 +458,10 @@ def _insertar_df_en_tabla(conn, cur, tabla, df):
     _asegurar_sp_cursor(conn, cur)
     tabla_obj = _tabla_calificada(conn, tabla)
     cols = list(df.columns)
-    filas = [tuple(None if pd.isna(x) else x for x in r) for r in df[cols].to_numpy()]
+    filas = [
+        tuple(_valor_limpio_sql(x) for x in r)
+        for r in df[cols].to_numpy()
+    ]
     insertar_lote(cur, tabla_obj, cols, filas)
     return len(filas)
 
@@ -454,6 +485,7 @@ def _asegurar_reduccion_cargada(conn, cur, xl, fecha_op, osom, pais):
                 codigo_osom=osom,
                 pais=pais,
             )
+            conn.commit()
             if n_red > 0:
                 print(f"   -> REDUCCION-CONTRATOS: {n_red} registro(s) guardados para {fecha_op} ({osom})")
     except Exception as e_red:
@@ -469,6 +501,11 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
     if not fecha_op or not osom:
         print(f"[IGNORADO] Nombre no reconocido: {nombre_excel}")
         return
+
+    try:
+        conn.rollback()
+    except Exception:
+        pass
 
     hash_actual = calcular_hash_bytes(contenido_bytes)
     cur = conn.cursor()
@@ -502,13 +539,23 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
                     f"""
                     SELECT COUNT(*) FROM {tbl_tcp}
                     WHERE fecha_operacion = ? AND pais = ?
+                    """,
+                    (fecha_op, pais),
+                )
+                tiene_tcp = (cur.fetchone()[0] or 0) > 0
+
+                ejecutar_sql(
+                    cur,
+                    f"""
+                    SELECT COUNT(*) FROM {tbl_tcp}
+                    WHERE fecha_operacion = ? AND pais = ?
                       AND COALESCE(TRIM(tipo_oferta), '') != ''
                       AND COALESCE(TRIM(punto_medida_contraparte), '') != ''
                     """,
                     (fecha_op, pais),
                 )
                 tiene_cols = (cur.fetchone()[0] or 0) > 0
-                if tiene_cols:
+                if tiene_tcp and tiene_cols:
                     xl_chk = pd.ExcelFile(io.BytesIO(contenido_bytes))
                     _asegurar_reduccion_cargada(conn, cur, xl_chk, fecha_op, osom, pais)
                     conn.commit()
@@ -516,14 +563,6 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
                     return
                 xl = pd.ExcelFile(io.BytesIO(contenido_bytes))
                 df_tcp_pre = parsear_hoja_tcp(xl, fecha_op, pais)
-                if df_tcp_pre.empty or (
-                    (df_tcp_pre["tipo_oferta"].str.strip() == "").all()
-                    and (df_tcp_pre["punto_medida_contraparte"].str.strip() == "").all()
-                ):
-                    _asegurar_reduccion_cargada(conn, cur, xl, fecha_op, osom, pais)
-                    conn.commit()
-                    print(f"[SKIP] {nombre_excel} (idéntico al ya cargado)")
-                    return
                 print(f"[UPDATE - Puntos Medida / Tipo Oferta] Completando columnas en {fecha_op} {pais} ({osom})...")
             elif ts_prev and ts_publicacion_eor and ts_publicacion_eor < ts_prev:
                 print(f"[SKIP - Versión antigua] {nombre_excel} ({ts_publicacion_eor}) es anterior a {arch_prev} ({ts_prev})")
@@ -547,7 +586,7 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
         n_pex = 0
         if not df_pex.empty:
             df_pex = df_pex.drop_duplicates(subset=["fecha_operacion", "fecha_hora", "codigo_nodo"], keep="last")
-            nodos_unicos = df_pex["codigo_nodo"].unique().tolist()
+            nodos_unicos = [n for n in df_pex["codigo_nodo"].unique().tolist() if n]
             if nodos_unicos:
                 placeholders = ", ".join(["?"] * len(nodos_unicos))
                 ejecutar_sql(
@@ -565,6 +604,7 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
             ejecutar_sql(cur, f"DELETE FROM {tbl_rtr} WHERE fecha_operacion = ?", (fecha_op,))
             n_rtr = _insertar_df_en_tabla(conn, cur, tbl_rtr, df_rtr)
 
+        conn.commit()
         print(f"   -> Filas guardadas: PEX={n_pex}, TCP={n_tcp}, TOP={n_top}, RTR={n_rtr}")
 
         try:
@@ -575,6 +615,7 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
                 codigo_osom=osom,
                 pais=pais,
             )
+            conn.commit()
             if n_red > 0:
                 print(f"   -> REDUCCION-CONTRATOS: {n_red} registro(s) guardados para {fecha_op} ({osom})")
         except Exception as e_red:
