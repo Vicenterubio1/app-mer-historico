@@ -40,6 +40,15 @@ def es_postgres(conn=None) -> bool:
     return url.startswith("postgres://") or url.startswith("postgresql://")
 
 
+def _aplicar_search_path_pg(conn):
+    if es_postgres(conn):
+        cur = conn.cursor()
+        try:
+            cur.execute(f"SET search_path TO {ESQUEMA_PG}, public;")
+        finally:
+            cur.close()
+
+
 def obtener_conexion():
     """Devuelve una conexión activa a PostgreSQL (esquema 'mer') o SQLite local."""
     url = obtener_database_url()
@@ -51,10 +60,12 @@ def obtener_conexion():
             url = f"{url}{sep}sslmode=require"
         conn = psycopg2.connect(url)
         cur = conn.cursor()
-        cur.execute(f"CREATE SCHEMA IF NOT EXISTS {ESQUEMA_PG};")
-        cur.execute(f"SET search_path TO {ESQUEMA_PG}, public;")
-        conn.commit()
-        cur.close()
+        try:
+            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {ESQUEMA_PG};")
+            cur.execute(f"SET search_path TO {ESQUEMA_PG}, public;")
+            conn.commit()
+        finally:
+            cur.close()
         return conn
     return sqlite3.connect(SQLITE_DB_PATH)
 
@@ -64,11 +75,13 @@ def ejecutar_consulta_df(sql: str, conn, params=None) -> pd.DataFrame:
     pg = es_postgres(conn)
     sql_adaptado = sql
     if pg:
+        _aplicar_search_path_pg(conn)
         sql_adaptado = sql_adaptado.replace("?", "%s")
         sql_adaptado = sql_adaptado.replace("date(fecha_hora)", "DATE(fecha_hora::timestamp)")
         sql_adaptado = sql_adaptado.replace("strftime('%H', fecha_hora)", "TO_CHAR(fecha_hora::timestamp, 'HH24')")
         sql_adaptado = sql_adaptado.replace("GROUP_CONCAT(pais, ', ')", "STRING_AGG(pais, ', ')")
-    return pd.read_sql(sql_adaptado, conn, params=params)
+    params_adap = tuple(params) if isinstance(params, list) else params
+    return pd.read_sql(sql_adaptado, conn, params=params_adap)
 
 
 def ejecutar_sql(cur, sql: str, params=None):
