@@ -161,17 +161,8 @@ def _calcular_potencia_consolidado_nodo(
     tarifa = float(TARIFA_POTENCIA_6GPANAM)
     pto_u = _limpiar_str(codigo_nodo).upper()
 
-    monto_eff = monto_manual_usd
-    if (monto_eff is None or float(monto_eff) <= 0.0) and agentes_prioridad:
-        for ag in agentes_prioridad:
-            overrides = obtener_potencia_manual_agente(conn, anio_i, mes_i, ag)
-            reg_ov = overrides.get(pto_u)
-            if reg_ov and reg_ov.get("monto_potencia_usd") and float(reg_ov["monto_potencia_usd"]) > 0.0:
-                monto_eff = float(reg_ov["monto_potencia_usd"])
-                break
-
-    if monto_eff is not None and float(monto_eff) > 0.0:
-        total_usd = float(monto_eff)
+    if monto_manual_usd is not None and float(monto_manual_usd) > 0.0:
+        total_usd = float(monto_manual_usd)
         mw_pagar = (total_usd / tarifa) if tarifa > 0 else 0.0
         return mw_pagar, tarifa, total_usd
 
@@ -338,7 +329,7 @@ def generar_pdf_mensual_todos_agentes_cnd(
     """
     Genera en una sola hoja horizontal el informe mensual consolidado de todos los
     agentes nacionales seleccionados, incluyendo fila única de Cargo por Potencia
-    (automática desde BD o manual guardada en BD).
+    (automática por defecto o manual si se activa en pantalla).
     """
     datos = construir_datos_mensuales_todos_agentes(
         conn=conn, anio=anio, mes=mes, agentes=agentes, pais_prefijo="3"
