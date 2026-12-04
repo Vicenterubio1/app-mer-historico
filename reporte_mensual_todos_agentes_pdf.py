@@ -1,7 +1,6 @@
 import os
-import re
 import calendar
-import unicodedata
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime
 import pandas as pd
 
@@ -20,15 +19,13 @@ from reportlab.platypus import (
 )
 from reportlab.lib.utils import ImageReader
 
-from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres, ESQUEMA_PG
-from catalogo_oficial_mer import DIRECTORIO_AGENTES_MER
+from db_mer import ejecutar_consulta_df, es_postgres, ESQUEMA_PG
 from potencia_mer import (
     TARIFA_POTENCIA_6GPANAM,
     calcular_potencia_mensual_bd,
 )
 from reporte_mensual_agente_pdf import (
     construir_datos_mensuales_agente,
-    obtener_potencia_manual_agente,
     MESES_CORTO_ES,
     MESES_LARGO_ES,
 )
@@ -49,6 +46,12 @@ def _limpiar_str(val):
     if s.endswith(".0"):
         s = s[:-2]
     return s
+
+
+def _redondear_centavos(val) -> float:
+    if val is None or pd.isna(val):
+        return 0.0
+    return float(Decimal(str(val)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def _formatear_fecha_corta_es(fecha_iso):
@@ -90,7 +93,7 @@ def _fmt_tarifa_con_unidad(val):
 
 
 def _fmt_usd_con_unidad(val):
-    return f"US$ {val:,.2f}"
+    return f"US$ {_redondear_centavos(val):,.2f}"
 
 
 def _obtener_agentes_mensual(conn, anio, mes, agentes=None, pais_prefijo="3"):
@@ -162,7 +165,7 @@ def _calcular_potencia_consolidado_nodo(
     pto_u = _limpiar_str(codigo_nodo).upper()
 
     if monto_manual_usd is not None and float(monto_manual_usd) > 0.0:
-        total_usd = float(monto_manual_usd)
+        total_usd = _redondear_centavos(monto_manual_usd)
         mw_pagar = (total_usd / tarifa) if tarifa > 0 else 0.0
         return mw_pagar, tarifa, total_usd
 
@@ -170,7 +173,7 @@ def _calcular_potencia_consolidado_nodo(
         horas_disp = max(0.0, min(float(horas_disponibles), horas_tot))
         factor = horas_disp / horas_tot if horas_tot > 0 else 1.0
         mw_pagar = mw_b * factor
-        total_usd = mw_pagar * tarifa
+        total_usd = _redondear_centavos(mw_pagar * tarifa)
         return mw_pagar, tarifa, total_usd
 
     try:
@@ -189,11 +192,11 @@ def _calcular_potencia_consolidado_nodo(
         info_bd = {}
 
     if not isinstance(info_bd, dict):
-        return mw_b, tarifa, mw_b * tarifa
+        return mw_b, tarifa, _redondear_centavos(mw_b * tarifa)
 
     mw_pagar = float(info_bd.get("mw_pagar", mw_b) or 0.0)
     tarifa_bd = float(info_bd.get("tarifa_usd_mw", tarifa) or tarifa)
-    total_usd = float(info_bd.get("total_usd", mw_pagar * tarifa_bd) or 0.0)
+    total_usd = _redondear_centavos(info_bd.get("total_usd", mw_pagar * tarifa_bd) or 0.0)
     return mw_pagar, tarifa_bd, total_usd
 
 
@@ -204,10 +207,6 @@ def construir_datos_mensuales_todos_agentes(
     agentes=None,
     pais_prefijo="3",
 ):
-    """
-    Consolida por día (01 al cierre del mes) las transacciones mensuales de todos los
-    agentes nacionales seleccionados en una sola estructura tabular.
-    """
     anio_i = int(anio)
     mes_i = int(mes)
     ultimo_dia = calendar.monthrange(anio_i, mes_i)[1]
@@ -282,7 +281,6 @@ def construir_datos_mensuales_todos_agentes(
 
 
 def _buscar_columna_contrato_potencia(agentes_data, cod_nodo, aliases=()):
-    """Localiza el índice de columna en la tabla consolidada donde ubicar el Cargo por Potencia."""
     pistas = [cod_nodo.upper()] + [a.upper() for a in aliases if a]
     col_cursor = 1
     primer_bloque_3denee = None
@@ -326,11 +324,6 @@ def generar_pdf_mensual_todos_agentes_cnd(
     punto_medida_3310_006="3_3310_006",
     monto_manual_3310_006=None,
 ):
-    """
-    Genera en una sola hoja horizontal el informe mensual consolidado de todos los
-    agentes nacionales seleccionados, incluyendo fila única de Cargo por Potencia
-    (automática por defecto o manual si se activa en pantalla).
-    """
     datos = construir_datos_mensuales_todos_agentes(
         conn=conn, anio=anio, mes=mes, agentes=agentes, pais_prefijo="3"
     )
