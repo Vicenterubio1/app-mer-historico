@@ -594,9 +594,21 @@ def generar_pdf_mensual_agente_cnd(
     pto_1 = _limpiar_str(punto_medida_3183_012).upper() or "3_3183_012"
     pto_2 = _limpiar_str(punto_medida_3310_006).upper() or "3_3310_006"
 
+    overrides_bd = obtener_potencia_manual_agente(conn, anio_i, mes_i, ag_cod)
+    man_1_eff = (
+        _redondear_centavos(monto_manual_3183_012)
+        if monto_manual_3183_012 is not None and float(monto_manual_3183_012) > 0.0
+        else (overrides_bd.get(pto_1) or {}).get("monto_potencia_usd")
+    )
+    man_2_eff = (
+        _redondear_centavos(monto_manual_3310_006)
+        if monto_manual_3310_006 is not None and float(monto_manual_3310_006) > 0.0
+        else (overrides_bd.get(pto_2) or {}).get("monto_potencia_usd")
+    )
+
     nodos_potencia = [
-        (mw_base_3183_012, horas_disp_3183_012, pto_1, monto_manual_3183_012, ("COPAN", "3_3183_012")),
-        (mw_base_3310_006, horas_disp_3310_006, pto_2, monto_manual_3310_006, ("PRADOS", "3_3310_006")),
+        (mw_base_3183_012, horas_disp_3183_012, pto_1, man_1_eff, ("COPAN", "3_3183_012")),
+        (mw_base_3310_006, horas_disp_3310_006, pto_2, man_2_eff, ("PRADOS", "3_3310_006")),
     ]
 
     cols_usadas = set()
