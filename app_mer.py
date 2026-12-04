@@ -430,7 +430,7 @@ def _formato_preview_3dec_mwh(df_prev, col_etiqueta):
 
 
 def _fmt_mw_unidad(val):
-    return f"{int(round(val)):,} MW" if abs(val - round(val)) < 1e-9 else f"{val:,.3f} MW"
+    return f"{int(round(val)):,} MW" if abs(val - round(val)) < 1e-9 else f"{val:,.5f} MW"
 
 
 def _fmt_tarifa_unidad(val):
