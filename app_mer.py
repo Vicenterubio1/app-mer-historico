@@ -1966,7 +1966,6 @@ with tab_reportes:
                     f"**{pto_ini_2_m}** = `{h_def_2_m:,.2f} h` (fuente: `{f2_src}`)."
                 )
 
-            # Selector apagado por defecto -> Cálculo automático activo por defecto
             usar_manual_m_ag = st.toggle(
                 "Habilitar edición de Monto Potencia Manual (US$)",
                 value=False,
@@ -2372,7 +2371,6 @@ with tab_reportes:
             )
             ag_pot_cons_ref = ags_cons_orden[0] if ags_cons_orden else "3DENEE"
 
-            # Selector apagado por defecto -> Cálculo automático activo por defecto
             usar_manual_t_ag = st.toggle(
                 "Habilitar edición de Monto Potencia Manual (US$)",
                 value=False,
