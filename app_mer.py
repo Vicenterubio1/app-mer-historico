@@ -49,12 +49,7 @@ from reporte_diario_agente_pdf import (
     construir_datos_diarios_agente,
     generar_pdf_diario_agente_cnd,
 )
-from reporte_mensual_agente_pdf import (
-    construir_datos_mensuales_agente,
-    generar_pdf_mensual_agente_cnd,
-    obtener_potencia_manual_agente,
-    guardar_potencia_manual_agente,
-)
+import reporte_mensual_agente_pdf as _rep_mensual_mod
 from reporte_mensual_todos_agentes_pdf import (
     construir_datos_mensuales_todos_agentes,
     generar_pdf_mensual_todos_agentes_cnd,
@@ -71,6 +66,9 @@ from declaraciones_contratos import (
     ZONA_HN,
 )
 from catalogo_oficial_mer import DIRECTORIO_AGENTES_MER
+
+construir_datos_mensuales_agente = _rep_mensual_mod.construir_datos_mensuales_agente
+generar_pdf_mensual_agente_cnd = _rep_mensual_mod.generar_pdf_mensual_agente_cnd
 
 st.set_page_config(page_title="Gestión Histórica MER", page_icon="⚡", layout="wide")
 
@@ -135,6 +133,150 @@ def limpiar_descarga(clave_bytes, clave_nombre):
     st.session_state.pop(clave_nombre, None)
 
 
+def asegurar_tabla_potencia_manual(conn):
+    """Crea la tabla para guardar ajustes manuales de Cargo por Potencia por mes, agente y nodo."""
+    try:
+        conn.rollback()
+    except Exception:
+        pass
+    tbl_pot = f"{ESQUEMA_PG}.config_potencia_mensual_agente" if es_postgres(conn) else "config_potencia_mensual_agente"
+    cur = conn.cursor()
+    try:
+        ejecutar_sql(
+            cur,
+            f"""
+            CREATE TABLE IF NOT EXISTS {tbl_pot} (
+                anio INTEGER NOT NULL,
+                mes INTEGER NOT NULL,
+                codigo_agente TEXT NOT NULL,
+                punto_medida TEXT NOT NULL,
+                monto_potencia_usd REAL,
+                mw_base REAL,
+                horas_disponibles REAL,
+                actualizado_en TEXT,
+                PRIMARY KEY (anio, mes, codigo_agente, punto_medida)
+            )
+            """,
+        )
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    finally:
+        cur.close()
+
+
+def obtener_potencia_manual_agente(conn, anio, mes, codigo_agente):
+    """Devuelve {punto_medida: {'monto_potencia_usd': ..., 'mw_base': ..., 'horas_disponibles': ...}}."""
+    asegurar_tabla_potencia_manual(conn)
+    tbl_pot = f"{ESQUEMA_PG}.config_potencia_mensual_agente" if es_postgres(conn) else "config_potencia_mensual_agente"
+    ag_cod = limpiar_texto_catalogo(codigo_agente).upper()
+    if not ag_cod:
+        return {}
+    try:
+        df = ejecutar_consulta_df(
+            f"""
+            SELECT UPPER(TRIM(punto_medida)) AS punto_medida,
+                   monto_potencia_usd,
+                   mw_base,
+                   horas_disponibles
+            FROM {tbl_pot}
+            WHERE anio = ? AND mes = ? AND UPPER(TRIM(codigo_agente)) = ?
+            """,
+            conn,
+            params=[int(anio), int(mes), ag_cod],
+        )
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return {}
+
+    res = {}
+    if not df.empty:
+        for _, r in df.iterrows():
+            pto = limpiar_texto_catalogo(r.get("punto_medida")).upper()
+            if not pto:
+                continue
+            m_val = r.get("monto_potencia_usd")
+            res[pto] = {
+                "monto_potencia_usd": float(m_val) if m_val is not None and not pd.isna(m_val) else None,
+                "mw_base": float(r.get("mw_base")) if r.get("mw_base") is not None and not pd.isna(r.get("mw_base")) else None,
+                "horas_disponibles": float(r.get("horas_disponibles")) if r.get("horas_disponibles") is not None and not pd.isna(r.get("horas_disponibles")) else None,
+            }
+    return res
+
+
+def guardar_potencia_manual_agente(
+    conn,
+    anio,
+    mes,
+    codigo_agente,
+    punto_medida,
+    monto_potencia_usd=None,
+    mw_base=None,
+    horas_disponibles=None,
+):
+    """Guarda o actualiza en BD el monto manual de potencia; si es None o <= 0 elimina el override."""
+    asegurar_tabla_potencia_manual(conn)
+    tbl_pot = f"{ESQUEMA_PG}.config_potencia_mensual_agente" if es_postgres(conn) else "config_potencia_mensual_agente"
+    ag_cod = limpiar_texto_catalogo(codigo_agente).upper()
+    pto = limpiar_texto_catalogo(punto_medida).upper()
+    if not ag_cod or not pto:
+        return
+
+    cur = conn.cursor()
+    try:
+        if monto_potencia_usd is None or float(monto_potencia_usd) <= 0.0:
+            ejecutar_sql(
+                cur,
+                f"""
+                DELETE FROM {tbl_pot}
+                WHERE anio = ? AND mes = ? AND UPPER(TRIM(codigo_agente)) = ? AND UPPER(TRIM(punto_medida)) = ?
+                """,
+                (int(anio), int(mes), ag_cod, pto),
+            )
+        else:
+            ahora_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            ejecutar_sql(
+                cur,
+                f"""
+                INSERT INTO {tbl_pot} (
+                    anio, mes, codigo_agente, punto_medida,
+                    monto_potencia_usd, mw_base, horas_disponibles, actualizado_en
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (anio, mes, codigo_agente, punto_medida) DO UPDATE SET
+                    monto_potencia_usd = excluded.monto_potencia_usd,
+                    mw_base = excluded.mw_base,
+                    horas_disponibles = excluded.horas_disponibles,
+                    actualizado_en = excluded.actualizado_en
+                """,
+                (
+                    int(anio),
+                    int(mes),
+                    ag_cod,
+                    pto,
+                    float(monto_potencia_usd),
+                    float(mw_base) if mw_base is not None else None,
+                    float(horas_disponibles) if horas_disponibles is not None else None,
+                    ahora_str,
+                ),
+            )
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        cur.close()
+
+
 def _llamar_pdf_mensual_agente_seguro(
     conn,
     anio,
@@ -169,6 +311,17 @@ def _llamar_pdf_mensual_agente_seguro(
     if "elaborado_por" in params:
         kwargs["elaborado_por"] = elaborado_por
 
+    tarifa = float(TARIFA_POTENCIA_6GPANAM_USD_MW_MES)
+    horas_tot = float(calendar.monthrange(int(anio), int(mes))[1] * 24)
+
+    h_eff_1 = float(horas_disp_1)
+    if monto_manual_1 is not None and float(monto_manual_1) > 0.0 and float(mw_base_1) > 0 and tarifa > 0:
+        h_eff_1 = (float(monto_manual_1) / (float(mw_base_1) * tarifa)) * horas_tot
+
+    h_eff_2 = float(horas_disp_2)
+    if monto_manual_2 is not None and float(monto_manual_2) > 0.0 and float(mw_base_2) > 0 and tarifa > 0:
+        h_eff_2 = (float(monto_manual_2) / (float(mw_base_2) * tarifa)) * horas_tot
+
     for name in params:
         low = name.lower()
         if "mw_base" in low and ("3183" in low or low.endswith("_1")):
@@ -176,9 +329,9 @@ def _llamar_pdf_mensual_agente_seguro(
         elif "mw_base" in low and ("3310" in low or low.endswith("_2")):
             kwargs[name] = float(mw_base_2)
         elif "horas" in low and ("3183" in low or low.endswith("_1")):
-            kwargs[name] = float(horas_disp_1)
+            kwargs[name] = h_eff_1
         elif "horas" in low and ("3310" in low or "3183_006" in low or low.endswith("_2")):
-            kwargs[name] = float(horas_disp_2)
+            kwargs[name] = h_eff_2
         elif "punto" in low and ("3183" in low or low.endswith("_1")):
             kwargs[name] = pto_1
         elif "punto" in low and ("3310" in low or low.endswith("_2")):
@@ -560,6 +713,7 @@ def inicializar_y_sincronizar_catalogo(conn):
     asegurar_esquema(conn)
     asegurar_tabla_ofertas(conn)
     asegurar_tablas_potencia(conn)
+    asegurar_tabla_potencia_manual(conn)
     cur = conn.cursor()
     ejecutar_sql(
         cur,
