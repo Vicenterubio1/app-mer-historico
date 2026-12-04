@@ -2079,14 +2079,21 @@ with tab_reportes:
             firma_pot_m = f"{mes_ag_sel}_{ag_mensual_sel}_{pto_ini_1_m}_{pto_ini_2_m}"
             key_man1_m = f"pot_man1_val_{firma_pot_m}"
             key_man2_m = f"pot_man2_val_{firma_pot_m}"
-            if st.session_state.get("_ultima_firma_pot_m") != firma_pot_m:
+
+            forzar_m = st.session_state.pop("_forzar_man_m", None)
+            if forzar_m is not None:
+                st.session_state["_ultima_firma_pot_m"] = firma_pot_m
+                st.session_state[key_man1_m] = float(forzar_m[0])
+                st.session_state[key_man2_m] = float(forzar_m[1])
+            elif st.session_state.get("_ultima_firma_pot_m") != firma_pot_m:
                 st.session_state["_ultima_firma_pot_m"] = firma_pot_m
                 st.session_state[key_man1_m] = ov_pto1_val
                 st.session_state[key_man2_m] = ov_pto2_val
-            elif key_man1_m not in st.session_state:
-                st.session_state[key_man1_m] = ov_pto1_val
-            elif key_man2_m not in st.session_state:
-                st.session_state[key_man2_m] = ov_pto2_val
+            else:
+                if key_man1_m not in st.session_state:
+                    st.session_state[key_man1_m] = ov_pto1_val
+                if key_man2_m not in st.session_state:
+                    st.session_state[key_man2_m] = ov_pto2_val
 
             usar_manual_m_ag = st.toggle(
                 "Habilitar edición de Monto Potencia Manual (US$)",
@@ -2219,18 +2226,22 @@ with tab_reportes:
                     finally:
                         c_save_pot.close()
                     cargar_potencia_manual_cache.clear()
-                    st.session_state[key_man1_m] = val1_g
-                    st.session_state[key_man2_m] = val2_g
-                    st.session_state["_ultima_firma_pot_m"] = firma_pot_m
+                    st.session_state["_forzar_man_m"] = (val1_g, val2_g)
+                    st.session_state["_msg_pot_guardado"] = (
+                        f"✅ Guardado en BD: Cto. 1 = US$ {val1_g:,.2f} · Cto. 2 = US$ {val2_g:,.2f}"
+                    )
                     limpiar_descarga("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre")
                     limpiar_descarga("pdf_todos_ag_bytes", "pdf_todos_ag_nombre")
-                    st.success(f"✅ Guardado en BD: Cto. 1 = US$ {val1_g:,.2f} · Cto. 2 = US$ {val2_g:,.2f}")
+                    st.rerun()
 
                 if st.button("🔄 Recalcular Horas BD", key="btn_recalc_horas_m_ag", use_container_width=True):
                     cargar_horas_potencia_bd_cache.clear()
                     st.session_state.pop(key_h1_m, None)
                     st.session_state.pop(key_h2_m, None)
                     st.rerun()
+
+            if "_msg_pot_guardado" in st.session_state:
+                st.success(st.session_state.pop("_msg_pot_guardado"))
 
             monto_man_1_m_eff = (
                 round(float(monto_manual_1_m_ag or 0.0), 2)
@@ -2477,14 +2488,21 @@ with tab_reportes:
             firma_pot_t = f"{mes_todos_sel}_{ag_pot_cons_ref}_{pto_ini_1_t}_{pto_ini_2_t}"
             key_man1_t = f"pot_man1_t_val_{firma_pot_t}"
             key_man2_t = f"pot_man2_t_val_{firma_pot_t}"
-            if st.session_state.get("_ultima_firma_pot_t") != firma_pot_t:
+
+            forzar_t = st.session_state.pop("_forzar_man_t", None)
+            if forzar_t is not None:
+                st.session_state["_ultima_firma_pot_t"] = firma_pot_t
+                st.session_state[key_man1_t] = float(forzar_t[0])
+                st.session_state[key_man2_t] = float(forzar_t[1])
+            elif st.session_state.get("_ultima_firma_pot_t") != firma_pot_t:
                 st.session_state["_ultima_firma_pot_t"] = firma_pot_t
                 st.session_state[key_man1_t] = ov_t_pto1_val
                 st.session_state[key_man2_t] = ov_t_pto2_val
-            elif key_man1_t not in st.session_state:
-                st.session_state[key_man1_t] = ov_t_pto1_val
-            elif key_man2_t not in st.session_state:
-                st.session_state[key_man2_t] = ov_t_pto2_val
+            else:
+                if key_man1_t not in st.session_state:
+                    st.session_state[key_man1_t] = ov_t_pto1_val
+                if key_man2_t not in st.session_state:
+                    st.session_state[key_man2_t] = ov_t_pto2_val
 
             usar_manual_t_ag = st.toggle(
                 "Habilitar edición de Monto Potencia Manual (US$)",
@@ -2616,18 +2634,22 @@ with tab_reportes:
                     finally:
                         c_save_pot_t.close()
                     cargar_potencia_manual_cache.clear()
-                    st.session_state[key_man1_t] = val1_tg
-                    st.session_state[key_man2_t] = val2_tg
-                    st.session_state["_ultima_firma_pot_t"] = firma_pot_t
+                    st.session_state["_forzar_man_t"] = (val1_tg, val2_tg)
+                    st.session_state["_msg_pot_t_guardado"] = (
+                        f"✅ Guardado en BD: Cto. 1 = US$ {val1_tg:,.2f} · Cto. 2 = US$ {val2_tg:,.2f}"
+                    )
                     limpiar_descarga("pdf_todos_ag_bytes", "pdf_todos_ag_nombre")
                     limpiar_descarga("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre")
-                    st.success(f"✅ Guardado en BD: Cto. 1 = US$ {val1_tg:,.2f} · Cto. 2 = US$ {val2_tg:,.2f}")
+                    st.rerun()
 
                 if st.button("🔄 Recalcular Horas BD", key="btn_recalc_horas_t_ag", use_container_width=True):
                     cargar_horas_potencia_bd_cache.clear()
                     st.session_state.pop(key_h1_t, None)
                     st.session_state.pop(key_h2_t, None)
                     st.rerun()
+
+            if "_msg_pot_t_guardado" in st.session_state:
+                st.success(st.session_state.pop("_msg_pot_t_guardado"))
 
             monto_man_1_t_eff = (
                 round(float(monto_manual_1_t_ag or 0.0), 2)
