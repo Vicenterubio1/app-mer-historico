@@ -3,10 +3,13 @@ import pandas as pd
 import os
 import io
 import hmac
+import hashlib
 import inspect
 import tempfile
 import contextlib
 import calendar
+import zipfile
+import time
 from datetime import datetime, timedelta, date
 from zoneinfo import ZoneInfo
 
@@ -73,6 +76,9 @@ st.set_page_config(page_title="Gestión Histórica MER", page_icon="⚡", layout
 
 MAX_BYTES_DECL = 10 * 1024 * 1024  # 10 MB para declaraciones (.xlsx, .xlsm, .xml)
 MAX_BYTES_ZIP = 25 * 1024 * 1024   # 25 MB por archivo ZIP en ingesta
+MAX_UNZIP_BYTES = 150 * 1024 * 1024  # 150 MB límite total descomprimido por ZIP
+MAX_LOGIN_ATTEMPTS = 5
+LOGIN_LOCKOUT_SECONDS = 60
 
 TARIFA_POTENCIA_6GPANAM_USD_MW_MES = TARIFA_POTENCIA_6GPANAM
 
@@ -130,6 +136,39 @@ def limpiar_descarga(clave_bytes, clave_nombre):
     """Elimina de session_state el archivo generado una vez que el usuario hace clic en Descargar."""
     st.session_state.pop(clave_bytes, None)
     st.session_state.pop(clave_nombre, None)
+
+
+def leer_y_borrar_temporal(ruta_archivo):
+    """Lee bytes de un archivo temporal y lo elimina de forma segura."""
+    if not ruta_archivo or not os.path.exists(ruta_archivo):
+        return None
+    try:
+        with open(ruta_archivo, "rb") as f:
+            return f.read()
+    finally:
+        try:
+            os.remove(ruta_archivo)
+        except Exception:
+            pass
+
+
+def validar_zip_seguro(raw_zip_bytes):
+    """Verifica que el ZIP no contenga rutas de escape (Zip Slip) ni expansión excesiva (Zip Bomb)."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_zip_bytes), "r") as zf:
+            total_uncompressed = 0
+            for info in zf.infolist():
+                nombre_norm = os.path.normpath(info.filename)
+                if nombre_norm.startswith("..") or os.path.isabs(nombre_norm) or ".." in nombre_norm.split(os.sep):
+                    return False, "Ruta inválida o sospechosa dentro del archivo ZIP."
+                total_uncompressed += max(0, int(info.file_size))
+                if total_uncompressed > MAX_UNZIP_BYTES:
+                    return False, "El contenido descomprimido del ZIP excede el límite permitido."
+        return True, ""
+    except zipfile.BadZipFile:
+        return False, "El archivo no es un ZIP válido."
+    except Exception:
+        return False, "No se pudo validar la integridad del archivo ZIP."
 
 
 def asegurar_tabla_potencia_manual(conn):
@@ -224,7 +263,7 @@ def obtener_potencia_manual_agente(conn, anio, mes, codigo_agente):
     return res
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=600, show_spinner=False)
 def cargar_potencia_manual_cache(anio, mes, codigo_agente):
     c = obtener_conexion()
     try:
@@ -317,7 +356,6 @@ def _llamar_pdf_mensual_agente_seguro(
     monto_manual_1=None,
     monto_manual_2=None,
 ):
-    """Llama a generar_pdf_mensual_agente_cnd adaptándose automáticamente a su firma."""
     sig = inspect.signature(generar_pdf_mensual_agente_cnd)
     params = sig.parameters
     kwargs = {}
@@ -384,7 +422,6 @@ def _llamar_pdf_mensual_todos_seguro(
     monto_manual_1=None,
     monto_manual_2=None,
 ):
-    """Llama a generar_pdf_mensual_todos_agentes_cnd adaptándose automáticamente a su firma."""
     sig = inspect.signature(generar_pdf_mensual_todos_agentes_cnd)
     params = sig.parameters
     kwargs = {}
@@ -436,7 +473,6 @@ def _llamar_pdf_mensual_todos_seguro(
 
 
 def _formato_preview_3dec_mwh(df_prev, col_etiqueta):
-    """Formatea toda energía/potencia (MWh) a 3 decimales y precios/montos (US$/MWh, Total US$) a 2 decimales."""
     return {
         col: ("{:,.3f}" if "(MWh)" in col or "[MWh]" in col else "{:,.2f}")
         for col in df_prev.columns
@@ -470,7 +506,6 @@ def _construir_filas_cargo_potencia_6gpanam(
     monto_manual_1=None,
     monto_manual_2=None,
 ):
-    """Construye las dos filas de 'Cargo por Potencia' (una por punto de medida)."""
     horas_tot = max(float(horas_totales_mes or 1.0), 1.0)
     valor_unitario = TARIFA_POTENCIA_6GPANAM_USD_MW_MES
 
@@ -540,9 +575,8 @@ def _construir_filas_cargo_potencia_6gpanam(
     return filas
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=600, show_spinner=False)
 def cargar_horas_potencia_bd_cache(anio, mes, pto_1, mw_1, pto_2, mw_2):
-    """Obtiene las horas efectivas mensuales desde BD."""
     c = obtener_conexion()
     try:
         try:
@@ -557,9 +591,9 @@ def cargar_horas_potencia_bd_cache(anio, mes, pto_1, mw_1, pto_2, mw_2):
         if isinstance(r2, dict):
             r2["_error"] = None
         return r1, r2
-    except Exception as e:
+    except Exception:
         horas_tot = float(calendar.monthrange(int(anio), int(mes))[1] * 24)
-        err_msg = str(e)
+        err_msg = "No fue posible calcular horas automáticamente desde la base de datos."
         return (
             {
                 "horas_efectivas": 0.0,
@@ -583,14 +617,12 @@ def cargar_horas_potencia_bd_cache(anio, mes, pto_1, mw_1, pto_2, mw_2):
 
 
 def _sincronizar_horas_input(clave_widget, horas_bd):
-    """Inicializa automáticamente el input con el cálculo de BD cuando cambia mes/punto/MW base, permitiendo edición manual posterior."""
     val_bd = round(float(horas_bd or 0.0), 4)
     if clave_widget not in st.session_state:
         st.session_state[clave_widget] = val_bd
 
 
 def _obtener_precios_contratos_desde_ofertas(conn, fecha_inicio=None, fecha_fin=None):
-    """Construye el diccionario de precios {(tipo, contraparte, nodo): precio} desde las ofertas cargadas."""
     try:
         asegurar_esquema(conn)
         por_fh, por_h = obtener_mapa_precios_ofertas(conn, fecha_inicio=fecha_inicio, fecha_fin=fecha_fin)
@@ -639,6 +671,38 @@ def _cruzar_precios_en_datos(datos, precios_of):
     return datos
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def obtener_plantilla_base_cache(fecha_decl_iso):
+    return generar_excel_consolidado_eor(
+        df_detalle=pd.DataFrame(),
+        fecha_operacion=fecha_decl_iso,
+        ruta_plantilla="HON20261129.xlsm",
+    )
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def construir_libro_catalogo_cache():
+    c_xl_cat = obtener_conexion()
+    try:
+        asegurar_esquema(c_xl_cat)
+        buffer_cat = io.BytesIO()
+        with pd.ExcelWriter(buffer_cat, engine="openpyxl") as writer:
+            df_n_xl = ejecutar_consulta_df("SELECT * FROM dim_catalogo_nodos ORDER BY codigo_nodo", c_xl_cat)
+            for col_n in ("nombre_nodo", "subestacion", "nivel_kv"):
+                if col_n in df_n_xl.columns:
+                    df_n_xl[col_n] = df_n_xl[col_n].apply(limpiar_texto_catalogo)
+            df_n_xl.to_excel(writer, sheet_name="Nodos", index=False)
+
+            df_a_xl = ejecutar_consulta_df("SELECT * FROM dim_catalogo_agentes ORDER BY pais, codigo_agente", c_xl_cat)
+            for col_a in ("nombre_agente", "tipo_agente"):
+                if col_a in df_a_xl.columns:
+                    df_a_xl[col_a] = df_a_xl[col_a].apply(limpiar_texto_catalogo)
+            df_a_xl.to_excel(writer, sheet_name="Agentes", index=False)
+        return buffer_cat.getvalue()
+    finally:
+        c_xl_cat.close()
+
+
 # ==========================================
 # CONTROL DE ACCESO PERSONALIZADO (st.secrets)
 # ==========================================
@@ -660,14 +724,43 @@ def obtener_usuarios_configurados():
     return {}
 
 
-def verificar_clave(clave_ingresada, clave_real):
-    if not clave_real:
+def verificar_clave(clave_ingresada, clave_almacenada):
+    """Verifica contraseña en texto plano o formato hash ('pbkdf2_sha256$iter$salt$hex' o 'sha256$salt$hex')."""
+    if not clave_almacenada or clave_ingresada is None:
         return False
-    return hmac.compare_digest(str(clave_ingresada), str(clave_real))
+    almacenada = str(clave_almacenada).strip()
+    ingresada = str(clave_ingresada)
+
+    if almacenada.startswith("pbkdf2_sha256$"):
+        try:
+            _, iter_s, salt, digest_hex = almacenada.split("$", 3)
+            dk = hashlib.pbkdf2_hmac(
+                "sha256",
+                ingresada.encode("utf-8"),
+                salt.encode("utf-8"),
+                int(iter_s),
+            )
+            return hmac.compare_digest(dk.hex(), digest_hex)
+        except Exception:
+            return False
+
+    if almacenada.startswith("sha256$"):
+        try:
+            _, salt, digest_hex = almacenada.split("$", 2)
+            calc = hashlib.sha256((salt + ingresada).encode("utf-8")).hexdigest()
+            return hmac.compare_digest(calc, digest_hex)
+        except Exception:
+            return False
+
+    return hmac.compare_digest(ingresada, almacenada)
 
 
 if "usuario_activo" not in st.session_state:
     st.session_state["usuario_activo"] = None
+if "login_failed_attempts" not in st.session_state:
+    st.session_state["login_failed_attempts"] = 0
+if "login_lock_until" not in st.session_state:
+    st.session_state["login_lock_until"] = 0.0
 
 
 def pantalla_login():
@@ -693,13 +786,28 @@ def pantalla_login():
     with col_centro:
         st.title("⚡ Sistema Histórico MER")
         st.caption("Mercado Eléctrico Regional · Acceso Personalizado")
+
+        ahora_ts = time.time()
+        bloqueado_hasta = float(st.session_state.get("login_lock_until", 0.0))
+        esta_bloqueado = ahora_ts < bloqueado_hasta
+        if esta_bloqueado:
+            restante = int(bloqueado_hasta - ahora_ts) + 1
+            st.warning(f"Demasiados intentos fallidos. Espera {restante} segundos antes de intentar nuevamente.")
+
         with st.form("form_login_personal", clear_on_submit=True):
             usr_in = st.text_input("Usuario:", placeholder="Ej. vicente").strip().lower()
             pwd_in = st.text_input("Contraseña:", type="password", placeholder="Ingresa tu contraseña...")
-            ingresar = st.form_submit_button("🔓 Ingresar al Sistema", type="primary", use_container_width=True)
+            ingresar = st.form_submit_button(
+                "🔓 Ingresar al Sistema",
+                type="primary",
+                use_container_width=True,
+                disabled=esta_bloqueado,
+            )
 
-            if ingresar:
-                limpiar_estado_sesion_usuario()
+            if ingresar and not esta_bloqueado:
+                autenticado = False
+                perfil_usuario = None
+
                 if usr_in and usr_in in usuarios_cfg:
                     datos_u = usuarios_cfg[usr_in]
                     pwd_real = str(datos_u.get("password", "")).strip()
@@ -708,33 +816,45 @@ def pantalla_login():
                         if rol_u not in ("admin", "visitante", "agente"):
                             rol_u = "visitante"
                         ag_u = str(datos_u.get("agente", datos_u.get("codigo_agente", ""))).strip().upper()
-                        st.session_state["usuario_activo"] = {
+                        perfil_usuario = {
                             "usuario": usr_in,
                             "nombre": str(datos_u.get("nombre", usr_in)).strip(),
                             "rol": rol_u,
                             "agente": ag_u,
                         }
-                        st.rerun()
-                    else:
-                        st.error("Usuario o contraseña incorrectos.")
+                        autenticado = True
                 elif not usr_in and verificar_clave(pwd_in, clave_admin_legacy):
-                    st.session_state["usuario_activo"] = {
+                    perfil_usuario = {
                         "usuario": "admin",
                         "nombre": "Administrador",
                         "rol": "admin",
                         "agente": "",
                     }
-                    st.rerun()
+                    autenticado = True
                 elif not usr_in and verificar_clave(pwd_in, clave_visitante_legacy):
-                    st.session_state["usuario_activo"] = {
+                    perfil_usuario = {
                         "usuario": "visitante",
                         "nombre": "Usuario Consulta",
                         "rol": "visitante",
                         "agente": "",
                     }
+                    autenticado = True
+
+                if autenticado and perfil_usuario:
+                    st.session_state["login_failed_attempts"] = 0
+                    st.session_state["login_lock_until"] = 0.0
+                    limpiar_estado_sesion_usuario()
+                    st.session_state["usuario_activo"] = perfil_usuario
                     st.rerun()
                 else:
-                    st.error("Usuario o contraseña incorrectos. Verifica tus credenciales.")
+                    fallos = int(st.session_state.get("login_failed_attempts", 0)) + 1
+                    st.session_state["login_failed_attempts"] = fallos
+                    if fallos >= MAX_LOGIN_ATTEMPTS:
+                        st.session_state["login_lock_until"] = time.time() + LOGIN_LOCKOUT_SECONDS
+                        st.session_state["login_failed_attempts"] = 0
+                        st.error("Se superó el límite de intentos. Acceso pausado temporalmente.")
+                    else:
+                        st.error("Usuario o contraseña incorrectos. Verifica tus credenciales.")
     return False
 
 
@@ -940,7 +1060,7 @@ def preparar_entorno_bd():
 
 
 # ==========================================
-# CONSULTAS CACHEADAS BLINDADAS
+# CONSULTAS CACHEADAS
 # ==========================================
 @st.cache_data(ttl=300, show_spinner=False)
 def cargar_metadatos_fechas():
@@ -1099,8 +1219,8 @@ def cargar_datos_indicadores_y_precios(f_ini, f_fin, pais_cod):
             params=params_filtro,
         )
         return df_pex, df_top_res, df_tcp_res, None
-    except Exception as e:
-        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), str(e)
+    except Exception:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), "No fue posible consultar los indicadores del periodo seleccionado."
     finally:
         c.close()
 
@@ -1355,11 +1475,7 @@ def renderizar_modulo_declaraciones_contratos(mapa_agentes_dict):
 
     with col_plantilla:
         st.markdown("<br>", unsafe_allow_html=True)
-        plantilla_vacia_bytes = generar_excel_consolidado_eor(
-            df_detalle=pd.DataFrame(),
-            fecha_operacion=fecha_decl_iso,
-            ruta_plantilla="HON20261129.xlsm",
-        )
+        plantilla_vacia_bytes = obtener_plantilla_base_cache(fecha_decl_iso)
         st.download_button(
             label="📥 Plantilla Base Excel (.xlsx)",
             data=plantilla_vacia_bytes,
@@ -1673,7 +1789,7 @@ with tab_reportes:
     else:
         df_pex, df_top_res, df_tcp_res, err_ind = cargar_datos_indicadores_y_precios(f_ini, f_fin, pais_cod)
         if err_ind:
-            st.warning(f"Aviso al consultar indicadores ({f_ini}): {err_ind}")
+            st.warning(err_ind)
 
         def extraer_val(df, tipo, col):
             if df.empty or "tipo" not in df.columns:
@@ -1810,6 +1926,8 @@ with tab_reportes:
                     disabled=not bool(ag_diario_sel),
                     key="btn_pdf_diario_ag",
                 ):
+                    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf_d:
+                        tmp_pdf_d = tf_d.name
                     c_d_pdf = obtener_conexion()
                     try:
                         try:
@@ -1831,10 +1949,15 @@ with tab_reportes:
                     finally:
                         c_d_pdf.close()
 
-                    if os.path.exists(ruta_pdf_d):
-                        with open(ruta_pdf_d, "rb") as f_d:
-                            st.session_state["pdf_diario_ag_bytes"] = f_d.read()
-                            st.session_state["pdf_diario_ag_nombre"] = os.path.basename(ruta_pdf_d)
+                    bytes_d = leer_y_borrar_temporal(ruta_pdf_d)
+                    if os.path.exists(tmp_pdf_d):
+                        try:
+                            os.remove(tmp_pdf_d)
+                        except Exception:
+                            pass
+                    if bytes_d:
+                        st.session_state["pdf_diario_ag_bytes"] = bytes_d
+                        st.session_state["pdf_diario_ag_nombre"] = os.path.basename(ruta_pdf_d)
 
             with col_d4:
                 st.markdown("<br>", unsafe_allow_html=True)
@@ -1980,10 +2103,7 @@ with tab_reportes:
             _sincronizar_horas_input(key_h2_m, h_def_2_m)
 
             if info_pot_m1.get("_error") or info_pot_m2.get("_error"):
-                st.warning(
-                    f"Aviso al calcular horas de potencia desde BD ({mes_ag_sel}): "
-                    f"{info_pot_m1.get('_error') or info_pot_m2.get('_error')}"
-                )
+                st.warning(info_pot_m1.get("_error") or info_pot_m2.get("_error"))
             else:
                 f1_src = info_pot_m1.get("fuente_principal", "SIN_DATOS")
                 f2_src = info_pot_m2.get("fuente_principal", "SIN_DATOS")
@@ -2228,10 +2348,10 @@ with tab_reportes:
                     finally:
                         c_m_pdf.close()
 
-                    if ruta_pdf_m and os.path.exists(ruta_pdf_m):
-                        with open(ruta_pdf_m, "rb") as f_m:
-                            st.session_state["pdf_mensual_ag_bytes"] = f_m.read()
-                            st.session_state["pdf_mensual_ag_nombre"] = os.path.basename(ruta_pdf_m)
+                    bytes_m = leer_y_borrar_temporal(ruta_pdf_m)
+                    if bytes_m:
+                        st.session_state["pdf_mensual_ag_bytes"] = bytes_m
+                        st.session_state["pdf_mensual_ag_nombre"] = os.path.basename(ruta_pdf_m)
 
             with col_m4:
                 st.markdown("<br>", unsafe_allow_html=True)
@@ -2286,19 +2406,15 @@ with tab_reportes:
                         ignore_index=True,
                     )
 
-                    def _fmt_mensual_celda(val, fmt_num):
-                        if isinstance(val, str):
-                            return val
-                        if val is None or pd.isna(val) or val == "":
-                            return ""
-                        return fmt_num.format(float(val))
-
-                    fmt_dict_m = {}
-                    for col_m in df_m_prev.columns:
-                        if col_m == "Fecha":
-                            continue
-                        pat = "{:,.3f}" if ("(MWh)" in col_m or "[MWh]" in col_m) else "{:,.2f}"
-                        fmt_dict_m[col_m] = lambda v, p=pat: _fmt_mensual_celda(v, p)
+                    fmt_dict_m = {
+                        col_m: (
+                            (lambda v: v if isinstance(v, str) else ("" if v is None or pd.isna(v) or v == "" else f"{float(v):,.3f}"))
+                            if ("(MWh)" in col_m or "[MWh]" in col_m)
+                            else (lambda v: v if isinstance(v, str) else ("" if v is None or pd.isna(v) or v == "" else f"{float(v):,.2f}"))
+                        )
+                        for col_m in df_m_prev.columns
+                        if col_m != "Fecha"
+                    }
 
                     st.dataframe(
                         df_m_prev.style.format(fmt_dict_m),
@@ -2372,10 +2488,7 @@ with tab_reportes:
             _sincronizar_horas_input(key_h2_t, h_def_2_t)
 
             if info_pot_t1.get("_error") or info_pot_t2.get("_error"):
-                st.warning(
-                    f"Aviso al calcular horas de potencia desde BD ({mes_todos_sel}): "
-                    f"{info_pot_t1.get('_error') or info_pot_t2.get('_error')}"
-                )
+                st.warning(info_pot_t1.get("_error") or info_pot_t2.get("_error"))
             else:
                 f1_t_src = info_pot_t1.get("fuente_principal", "SIN_DATOS")
                 f2_t_src = info_pot_t2.get("fuente_principal", "SIN_DATOS")
@@ -2632,10 +2745,10 @@ with tab_reportes:
                     finally:
                         c_ta_pdf.close()
 
-                    if ruta_pdf_ta and os.path.exists(ruta_pdf_ta):
-                        with open(ruta_pdf_ta, "rb") as f_ta:
-                            st.session_state["pdf_todos_ag_bytes"] = f_ta.read()
-                            st.session_state["pdf_todos_ag_nombre"] = os.path.basename(ruta_pdf_ta)
+                    bytes_ta = leer_y_borrar_temporal(ruta_pdf_ta)
+                    if bytes_ta:
+                        st.session_state["pdf_todos_ag_bytes"] = bytes_ta
+                        st.session_state["pdf_todos_ag_nombre"] = os.path.basename(ruta_pdf_ta)
 
             with col_ta4:
                 st.markdown("<br>", unsafe_allow_html=True)
@@ -2702,19 +2815,15 @@ with tab_reportes:
                         ignore_index=True,
                     )
 
-                    def _fmt_todos_celda(val, fmt_num):
-                        if isinstance(val, str):
-                            return val
-                        if val is None or pd.isna(val) or val == "":
-                            return ""
-                        return fmt_num.format(float(val))
-
-                    fmt_dict_t = {}
-                    for col_t in df_t_prev.columns:
-                        if col_t == "Fecha":
-                            continue
-                        pat = "{:,.3f}" if ("(MWh)" in col_t or "[MWh]" in col_t) else "{:,.2f}"
-                        fmt_dict_t[col_t] = lambda v, p=pat: _fmt_todos_celda(v, p)
+                    fmt_dict_t = {
+                        col_t: (
+                            (lambda v: v if isinstance(v, str) else ("" if v is None or pd.isna(v) or v == "" else f"{float(v):,.3f}"))
+                            if ("(MWh)" in col_t or "[MWh]" in col_t)
+                            else (lambda v: v if isinstance(v, str) else ("" if v is None or pd.isna(v) or v == "" else f"{float(v):,.2f}"))
+                        )
+                        for col_t in df_t_prev.columns
+                        if col_t != "Fecha"
+                    }
 
                     st.dataframe(
                         df_t_prev.style.format(fmt_dict_t),
@@ -2865,10 +2974,10 @@ with tab_reportes:
                     finally:
                         c_pdf.close()
 
-                    if os.path.exists(ruta_pdf):
-                        with open(ruta_pdf, "rb") as f_pdf:
-                            st.session_state["pdf_cnd_bytes"] = f_pdf.read()
-                            st.session_state["pdf_cnd_nombre"] = os.path.basename(ruta_pdf)
+                    bytes_cnd = leer_y_borrar_temporal(ruta_pdf)
+                    if bytes_cnd:
+                        st.session_state["pdf_cnd_bytes"] = bytes_cnd
+                        st.session_state["pdf_cnd_nombre"] = os.path.basename(ruta_pdf)
 
                 if "pdf_cnd_bytes" in st.session_state:
                     st.download_button(
@@ -2952,10 +3061,10 @@ with tab_reportes:
                 finally:
                     c_an.close()
 
-                if os.path.exists(ruta_pdf_an):
-                    with open(ruta_pdf_an, "rb") as f_an:
-                        st.session_state["pdf_anual_bytes"] = f_an.read()
-                        st.session_state["pdf_anual_nombre"] = os.path.basename(ruta_pdf_an)
+                bytes_an = leer_y_borrar_temporal(ruta_pdf_an)
+                if bytes_an:
+                    st.session_state["pdf_anual_bytes"] = bytes_an
+                    st.session_state["pdf_anual_nombre"] = os.path.basename(ruta_pdf_an)
 
         with col_an_dl:
             st.markdown("<br>", unsafe_allow_html=True)
@@ -3068,10 +3177,10 @@ with tab_reportes:
                 finally:
                     c_cv.close()
 
-                if os.path.exists(ruta_pdf_cv):
-                    with open(ruta_pdf_cv, "rb") as f_cv:
-                        st.session_state["pdf_cv_bytes"] = f_cv.read()
-                        st.session_state["pdf_cv_nombre"] = os.path.basename(ruta_pdf_cv)
+                bytes_cv = leer_y_borrar_temporal(ruta_pdf_cv)
+                if bytes_cv:
+                    st.session_state["pdf_cv_bytes"] = bytes_cv
+                    st.session_state["pdf_cv_nombre"] = os.path.basename(ruta_pdf_cv)
 
         with col_cv2:
             if "pdf_cv_bytes" in st.session_state:
@@ -3287,10 +3396,10 @@ with tab_reportes:
             if st.button("Generar Archivo Excel (.xlsx)", type="primary", use_container_width=True):
                 with st.spinner("Construyendo libro de Excel multi-hoja..."):
                     archivo_xlsx = exportar_reporte_mer(fecha_inicio=f_ini, fecha_fin=f_fin, pais_filtro=pais_cod)
-                    if os.path.exists(archivo_xlsx):
-                        with open(archivo_xlsx, "rb") as f_excel:
-                            st.session_state["xlsx_bytes"] = f_excel.read()
-                            st.session_state["xlsx_nombre"] = archivo_xlsx
+                    bytes_xl = leer_y_borrar_temporal(archivo_xlsx)
+                    if bytes_xl:
+                        st.session_state["xlsx_bytes"] = bytes_xl
+                        st.session_state["xlsx_nombre"] = os.path.basename(archivo_xlsx)
 
         with col_btn2:
             if "xlsx_bytes" in st.session_state:
@@ -3624,28 +3733,11 @@ with tab_catalogo:
 
     with subtab_excel_cat:
         st.markdown("Descarga el catálogo actual a Excel para consulta o edición.")
-        c_xl_cat = obtener_conexion()
-        try:
-            asegurar_esquema(c_xl_cat)
-            buffer_cat = io.BytesIO()
-            with pd.ExcelWriter(buffer_cat, engine="openpyxl") as writer:
-                df_n_xl = ejecutar_consulta_df("SELECT * FROM dim_catalogo_nodos ORDER BY codigo_nodo", c_xl_cat)
-                for col_n in ("nombre_nodo", "subestacion", "nivel_kv"):
-                    if col_n in df_n_xl.columns:
-                        df_n_xl[col_n] = df_n_xl[col_n].apply(limpiar_texto_catalogo)
-                df_n_xl.to_excel(writer, sheet_name="Nodos", index=False)
-
-                df_a_xl = ejecutar_consulta_df("SELECT * FROM dim_catalogo_agentes ORDER BY pais, codigo_agente", c_xl_cat)
-                for col_a in ("nombre_agente", "tipo_agente"):
-                    if col_a in df_a_xl.columns:
-                        df_a_xl[col_a] = df_a_xl[col_a].apply(limpiar_texto_catalogo)
-                df_a_xl.to_excel(writer, sheet_name="Agentes", index=False)
-        finally:
-            c_xl_cat.close()
+        cat_bytes = construir_libro_catalogo_cache()
 
         st.download_button(
             label="⬇️ Descargar Plantilla_Catalogo_MER.xlsx",
-            data=buffer_cat.getvalue(),
+            data=cat_bytes,
             file_name="Plantilla_Catalogo_MER.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
@@ -3730,10 +3822,15 @@ if es_admin and tab_ingesta is not None:
         if archivos_subidos:
             archivos_validos = []
             for up_file in archivos_subidos:
-                if len(up_file.getbuffer()) > MAX_BYTES_ZIP:
+                raw_z = bytes(up_file.getbuffer())
+                if len(raw_z) > MAX_BYTES_ZIP:
                     st.error(f"⛔ '{up_file.name}' supera el límite de 25 MB y fue omitido.")
-                else:
-                    archivos_validos.append(up_file)
+                    continue
+                ok_zip, motivo_zip = validar_zip_seguro(raw_z)
+                if not ok_zip:
+                    st.error(f"⛔ '{up_file.name}' rechazado: {motivo_zip}")
+                    continue
+                archivos_validos.append((up_file.name, raw_z))
 
             if archivos_validos:
                 st.info(f"{len(archivos_validos)} archivo(s) listo(s) para procesar.")
@@ -3741,10 +3838,10 @@ if es_admin and tab_ingesta is not None:
                     log_buffer = io.StringIO()
                     with st.spinner("Leyendo archivos Excel y actualizando base de datos..."):
                         with tempfile.TemporaryDirectory() as tmpdir:
-                            for up_file in archivos_validos:
-                                ruta_tmp = os.path.join(tmpdir, os.path.basename(up_file.name))
+                            for fname, raw_z in archivos_validos:
+                                ruta_tmp = os.path.join(tmpdir, os.path.basename(fname))
                                 with open(ruta_tmp, "wb") as f_out:
-                                    f_out.write(up_file.getbuffer())
+                                    f_out.write(raw_z)
 
                             with contextlib.redirect_stdout(log_buffer):
                                 procesar_carpeta(tmpdir)
@@ -3755,12 +3852,12 @@ if es_admin and tab_ingesta is not None:
                                     asegurar_tablas_potencia(c_red)
                                     res_red = sincronizar_reducciones_desde_zip_o_carpeta(c_red, tmpdir)
                                     print(f"[REDUCCIONES] Sincronizadas: {res_red}")
-                                except Exception as e_red:
+                                except Exception:
                                     try:
                                         c_red.rollback()
                                     except Exception:
                                         pass
-                                    print(f"[ERROR REDUCCIONES] {e_red}")
+                                    print("[ERROR REDUCCIONES] No fue posible sincronizar reducciones.")
                                 finally:
                                     c_red.close()
 
