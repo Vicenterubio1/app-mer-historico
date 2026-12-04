@@ -169,7 +169,6 @@ def asegurar_tabla_potencia_manual(conn):
 
 def obtener_potencia_manual_agente(conn, anio, mes, codigo_agente):
     """Devuelve {punto_medida: {'monto_potencia_usd': ..., 'mw_base': ..., 'horas_disponibles': ...}}."""
-    asegurar_tabla_potencia_manual(conn)
     tbl_pot = f"{ESQUEMA_PG}.config_potencia_mensual_agente" if es_postgres(conn) else "config_potencia_mensual_agente"
     ag_cod = limpiar_texto_catalogo(codigo_agente).upper()
     if not ag_cod:
@@ -190,9 +189,25 @@ def obtener_potencia_manual_agente(conn, anio, mes, codigo_agente):
     except Exception:
         try:
             conn.rollback()
+            asegurar_tabla_potencia_manual(conn)
+            df = ejecutar_consulta_df(
+                f"""
+                SELECT UPPER(TRIM(punto_medida)) AS punto_medida,
+                       monto_potencia_usd,
+                       mw_base,
+                       horas_disponibles
+                FROM {tbl_pot}
+                WHERE anio = ? AND mes = ? AND UPPER(TRIM(codigo_agente)) = ?
+                """,
+                conn,
+                params=[int(anio), int(mes), ag_cod],
+            )
         except Exception:
-            pass
-        return {}
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return {}
 
     res = {}
     if not df.empty:
@@ -207,6 +222,16 @@ def obtener_potencia_manual_agente(conn, anio, mes, codigo_agente):
                 "horas_disponibles": float(r.get("horas_disponibles")) if r.get("horas_disponibles") is not None and not pd.isna(r.get("horas_disponibles")) else None,
             }
     return res
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def cargar_potencia_manual_cache(anio, mes, codigo_agente):
+    c = obtener_conexion()
+    try:
+        asegurar_esquema(c)
+        return obtener_potencia_manual_agente(c, int(anio), int(mes), codigo_agente)
+    finally:
+        c.close()
 
 
 def guardar_potencia_manual_agente(
@@ -515,7 +540,7 @@ def _construir_filas_cargo_potencia_6gpanam(
     return filas
 
 
-@st.cache_data(ttl=120, show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def cargar_horas_potencia_bd_cache(anio, mes, pto_1, mw_1, pto_2, mw_2):
     """Obtiene las horas efectivas mensuales desde BD."""
     c = obtener_conexion()
@@ -525,7 +550,6 @@ def cargar_horas_potencia_bd_cache(anio, mes, pto_1, mw_1, pto_2, mw_2):
         except Exception:
             pass
         asegurar_esquema(c)
-        asegurar_tablas_potencia(c)
         r1 = calcular_potencia_mensual_bd(c, int(anio), int(mes), pto_1, mw_base_default=float(mw_1))
         r2 = calcular_potencia_mensual_bd(c, int(anio), int(mes), pto_2, mw_base_default=float(mw_2))
         if isinstance(r1, dict):
@@ -1123,6 +1147,7 @@ def cargar_agentes_nacionales_activos():
         c.close()
 
 
+@st.cache_data(ttl=300, show_spinner=False)
 def cargar_datos_diarios_agente_cache(fecha_op, ag_cod):
     c = obtener_conexion()
     try:
@@ -1144,6 +1169,7 @@ def cargar_datos_diarios_agente_cache(fecha_op, ag_cod):
         c.close()
 
 
+@st.cache_data(ttl=300, show_spinner=False)
 def cargar_datos_mensuales_agente_cache(anio_op, mes_op, ag_cod):
     c = obtener_conexion()
     try:
@@ -1152,7 +1178,7 @@ def cargar_datos_mensuales_agente_cache(anio_op, mes_op, ag_cod):
         except Exception:
             pass
         asegurar_esquema(c)
-        datos = construir_datos_mensuales_agente(c, anio_op, mes_op, ag_cod)
+        datos = construir_datos_mensuales_agente(c, int(anio_op), int(mes_op), ag_cod)
         precios_of = _obtener_precios_contratos_desde_ofertas(c)
         return _cruzar_precios_en_datos(datos, precios_of)
     except Exception:
@@ -1165,7 +1191,8 @@ def cargar_datos_mensuales_agente_cache(anio_op, mes_op, ag_cod):
         c.close()
 
 
-def cargar_datos_mensuales_todos_agentes_cache(anio_op, mes_op, agentes_lista, pais_pref):
+@st.cache_data(ttl=300, show_spinner=False)
+def cargar_datos_mensuales_todos_agentes_cache(anio_op, mes_op, agentes_tuple, pais_pref):
     c = obtener_conexion()
     try:
         try:
@@ -1174,7 +1201,7 @@ def cargar_datos_mensuales_todos_agentes_cache(anio_op, mes_op, agentes_lista, p
             pass
         asegurar_esquema(c)
         return construir_datos_mensuales_todos_agentes(
-            c, anio_op, mes_op, agentes=list(agentes_lista) if agentes_lista else None, pais_prefijo=pais_pref
+            c, int(anio_op), int(mes_op), agentes=list(agentes_tuple) if agentes_tuple else None, pais_prefijo=pais_pref
         )
     except Exception:
         try:
@@ -1191,7 +1218,7 @@ def cargar_df_mensual_cnd_cache(anio_cnd, mes_num_cnd, ag_nac_sel, cp_sel, tipo_
     c = obtener_conexion()
     try:
         asegurar_esquema(c)
-        return construir_df_mensual_cnd(c, anio_cnd, mes_num_cnd, ag_nac_sel, cp_sel, tipo_tr_cnd)
+        return construir_df_mensual_cnd(c, int(anio_cnd), int(mes_num_cnd), ag_nac_sel, cp_sel, tipo_tr_cnd)
     finally:
         c.close()
 
@@ -1201,7 +1228,7 @@ def cargar_df_anual_mer_cache(anio_sel, pais_cod, mes_hasta):
     c = obtener_conexion()
     try:
         asegurar_esquema(c)
-        return construir_df_anual_mer(c, anio_sel, pais_cod, mes_hasta=mes_hasta)
+        return construir_df_anual_mer(c, int(anio_sel), pais_cod, mes_hasta=int(mes_hasta))
     finally:
         c.close()
 
@@ -1976,14 +2003,7 @@ with tab_reportes:
 
             overrides_pot_m = {}
             if usar_manual_m_ag and ag_mensual_sel:
-                c_ov_m = obtener_conexion()
-                try:
-                    asegurar_esquema(c_ov_m)
-                    overrides_pot_m = obtener_potencia_manual_agente(
-                        c_ov_m, anio_m_ag, mes_m_ag, ag_mensual_sel
-                    )
-                finally:
-                    c_ov_m.close()
+                overrides_pot_m = cargar_potencia_manual_cache(anio_m_ag, mes_m_ag, ag_mensual_sel)
 
             ov_pto1_val = float(
                 (overrides_pot_m.get(pto_ini_1_m.upper()) or {}).get("monto_potencia_usd") or 0.0
@@ -2140,6 +2160,7 @@ with tab_reportes:
                         )
                     finally:
                         c_save_pot.close()
+                    cargar_potencia_manual_cache.clear()
                     limpiar_descarga("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre")
                     limpiar_descarga("pdf_todos_ag_bytes", "pdf_todos_ag_nombre")
                     st.success("✅ Montos de potencia guardados en la base de datos.")
@@ -2381,17 +2402,12 @@ with tab_reportes:
 
             overrides_pot_t = {}
             if usar_manual_t_ag:
-                c_ov_t = obtener_conexion()
-                try:
-                    asegurar_esquema(c_ov_t)
-                    for ag_chk in ags_cons_orden:
-                        ov_tmp = obtener_potencia_manual_agente(c_ov_t, anio_t_ag, mes_t_ag, ag_chk)
-                        if ov_tmp:
-                            overrides_pot_t = ov_tmp
-                            ag_pot_cons_ref = ag_chk
-                            break
-                finally:
-                    c_ov_t.close()
+                for ag_chk in ags_cons_orden:
+                    ov_tmp = cargar_potencia_manual_cache(anio_t_ag, mes_t_ag, ag_chk)
+                    if ov_tmp:
+                        overrides_pot_t = ov_tmp
+                        ag_pot_cons_ref = ag_chk
+                        break
 
             ov_t_pto1_val = float(
                 (overrides_pot_t.get(pto_ini_1_t.upper()) or {}).get("monto_potencia_usd") or 0.0
@@ -2547,6 +2563,7 @@ with tab_reportes:
                         )
                     finally:
                         c_save_pot_t.close()
+                    cargar_potencia_manual_cache.clear()
                     limpiar_descarga("pdf_todos_ag_bytes", "pdf_todos_ag_nombre")
                     limpiar_descarga("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre")
                     st.success("✅ Montos de potencia guardados en la base de datos.")
@@ -2646,7 +2663,7 @@ with tab_reportes:
 
             if ags_cons_sel:
                 datos_todos_prev = cargar_datos_mensuales_todos_agentes_cache(
-                    anio_t_ag, mes_t_ag, tuple(ags_cons_sel), "3"
+                    anio_t_ag, mes_t_ag, tuple(sorted(ags_cons_sel)), "3"
                 )
                 df_t_prev = datos_todos_prev["df_resumen"].copy()
                 if not df_t_prev.empty:
