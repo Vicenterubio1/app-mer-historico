@@ -50,10 +50,7 @@ from reporte_diario_agente_pdf import (
     generar_pdf_diario_agente_cnd,
 )
 import reporte_mensual_agente_pdf as _rep_mensual_mod
-from reporte_mensual_todos_agentes_pdf import (
-    construir_datos_mensuales_todos_agentes,
-    generar_pdf_mensual_todos_agentes_cnd,
-)
+import reporte_mensual_todos_agentes_pdf as _rep_todos_mod
 from declaraciones_contratos import (
     evaluar_semaforo_declaracion,
     parsear_archivo_declaracion,
@@ -69,6 +66,8 @@ from catalogo_oficial_mer import DIRECTORIO_AGENTES_MER
 
 construir_datos_mensuales_agente = _rep_mensual_mod.construir_datos_mensuales_agente
 generar_pdf_mensual_agente_cnd = _rep_mensual_mod.generar_pdf_mensual_agente_cnd
+construir_datos_mensuales_todos_agentes = _rep_todos_mod.construir_datos_mensuales_todos_agentes
+generar_pdf_mensual_todos_agentes_cnd = _rep_todos_mod.generar_pdf_mensual_todos_agentes_cnd
 
 st.set_page_config(page_title="Gestión Histórica MER", page_icon="⚡", layout="wide")
 
@@ -357,6 +356,8 @@ def _llamar_pdf_mensual_todos_seguro(
     mw_base_2,
     horas_disp_2,
     pto_2,
+    monto_manual_1=None,
+    monto_manual_2=None,
 ):
     """Llama a generar_pdf_mensual_todos_agentes_cnd adaptándose automáticamente a su firma."""
     sig = inspect.signature(generar_pdf_mensual_todos_agentes_cnd)
@@ -376,6 +377,17 @@ def _llamar_pdf_mensual_todos_seguro(
     if "elaborado_por" in params:
         kwargs["elaborado_por"] = elaborado_por
 
+    tarifa = float(TARIFA_POTENCIA_6GPANAM_USD_MW_MES)
+    horas_tot = float(calendar.monthrange(int(anio), int(mes))[1] * 24)
+
+    h_eff_1 = float(horas_disp_1)
+    if monto_manual_1 is not None and float(monto_manual_1) > 0.0 and float(mw_base_1) > 0 and tarifa > 0:
+        h_eff_1 = (float(monto_manual_1) / (float(mw_base_1) * tarifa)) * horas_tot
+
+    h_eff_2 = float(horas_disp_2)
+    if monto_manual_2 is not None and float(monto_manual_2) > 0.0 and float(mw_base_2) > 0 and tarifa > 0:
+        h_eff_2 = (float(monto_manual_2) / (float(mw_base_2) * tarifa)) * horas_tot
+
     for name in params:
         low = name.lower()
         if "mw_base" in low and ("3183" in low or low.endswith("_1")):
@@ -383,13 +395,17 @@ def _llamar_pdf_mensual_todos_seguro(
         elif "mw_base" in low and ("3310" in low or low.endswith("_2")):
             kwargs[name] = float(mw_base_2)
         elif "horas" in low and ("3183" in low or low.endswith("_1")):
-            kwargs[name] = float(horas_disp_1)
+            kwargs[name] = h_eff_1
         elif "horas" in low and ("3310" in low or "3183_006" in low or low.endswith("_2")):
-            kwargs[name] = float(horas_disp_2)
+            kwargs[name] = h_eff_2
         elif "punto" in low and ("3183" in low or low.endswith("_1")):
             kwargs[name] = pto_1
         elif "punto" in low and ("3310" in low or low.endswith("_2")):
             kwargs[name] = pto_2
+        elif "monto_manual" in low and ("3183" in low or low.endswith("_1")):
+            kwargs[name] = float(monto_manual_1) if monto_manual_1 and float(monto_manual_1) > 0 else None
+        elif "monto_manual" in low and ("3310" in low or low.endswith("_2")):
+            kwargs[name] = float(monto_manual_2) if monto_manual_2 and float(monto_manual_2) > 0 else None
 
     return generar_pdf_mensual_todos_agentes_cnd(**kwargs)
 
@@ -2103,6 +2119,7 @@ with tab_reportes:
                     finally:
                         c_save_pot.close()
                     limpiar_descarga("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre")
+                    limpiar_descarga("pdf_todos_ag_bytes", "pdf_todos_ag_nombre")
                     st.success("✅ Montos de potencia guardados en la base de datos.")
                     st.rerun()
 
@@ -2321,10 +2338,51 @@ with tab_reportes:
                 st.caption(
                     f"⚙️ Cálculo automático BD ({mes_todos_sel}): "
                     f"**{pto_ini_1_t}** = `{h_def_1_t:,.2f} h` (fuente: `{f1_t_src}`) · "
-                    f"**{pto_ini_2_t}** = `{h_def_2_t:,.2f} h` (fuente: `{f2_t_src}`). Puedes ajustar el valor manualmente si lo requieres."
+                    f"**{pto_ini_2_t}** = `{h_def_2_t:,.2f} h` (fuente: `{f2_t_src}`). Puedes ajustar horas o ingresar el monto manual en US$."
                 )
 
-            col_pot_t1, col_pot_t2, col_pot_t3, col_pot_t4 = st.columns([1.1, 1.3, 1.2, 1.2])
+            ags_cons_actuales = st.session_state.get("todos_ag_lista", default_ags_cons)
+            ags_cons_orden = sorted(
+                [limpiar_codigo(a).upper() for a in ags_cons_actuales if limpiar_codigo(a)],
+                key=lambda x: ({"3DENEE": 0, "3GENEE": 1}.get(x, 99), x),
+            )
+            ag_pot_cons_ref = ags_cons_orden[0] if ags_cons_orden else "3DENEE"
+
+            overrides_pot_t = {}
+            c_ov_t = obtener_conexion()
+            try:
+                asegurar_esquema(c_ov_t)
+                for ag_chk in ags_cons_orden:
+                    ov_tmp = obtener_potencia_manual_agente(c_ov_t, anio_t_ag, mes_t_ag, ag_chk)
+                    if ov_tmp:
+                        overrides_pot_t = ov_tmp
+                        ag_pot_cons_ref = ag_chk
+                        break
+            finally:
+                c_ov_t.close()
+
+            ov_t_pto1_val = float(
+                (overrides_pot_t.get(pto_ini_1_t.upper()) or {}).get("monto_potencia_usd") or 0.0
+            )
+            ov_t_pto2_val = float(
+                (overrides_pot_t.get(pto_ini_2_t.upper()) or {}).get("monto_potencia_usd") or 0.0
+            )
+
+            key_man1_t = f"pot_monto_manual_1_t_ag_{mes_todos_sel}_{ag_pot_cons_ref}_{pto_ini_1_t}"
+            key_man2_t = f"pot_monto_manual_2_t_ag_{mes_todos_sel}_{ag_pot_cons_ref}_{pto_ini_2_t}"
+            if key_man1_t not in st.session_state:
+                st.session_state[key_man1_t] = round(ov_t_pto1_val, 2)
+            if key_man2_t not in st.session_state:
+                st.session_state[key_man2_t] = round(ov_t_pto2_val, 2)
+
+            if ov_t_pto1_val > 0 or ov_t_pto2_val > 0:
+                st.info(
+                    f"📌 Monto de potencia manual guardado en BD ({mes_todos_sel} · `{ag_pot_cons_ref}`): "
+                    f"**{pto_ini_1_t}** = `US$ {ov_t_pto1_val:,.2f}` · **{pto_ini_2_t}** = `US$ {ov_t_pto2_val:,.2f}` "
+                    f"(pon `0.00` y guarda para volver al cálculo automático)."
+                )
+
+            col_pot_t1, col_pot_t2, col_pot_t3, col_pot_t4, col_pot_t5 = st.columns([1.0, 1.15, 1.05, 1.25, 1.15])
             with col_pot_t1:
                 mw_base_1_t_ag = st.number_input(
                     "MW Base Contrato 1 (6GPANAM):",
@@ -2356,9 +2414,20 @@ with tab_reportes:
                     args=("pdf_todos_ag_bytes", "pdf_todos_ag_nombre"),
                 )
             with col_pot_t4:
+                monto_manual_1_t_ag = st.number_input(
+                    "Monto Potencia Manual Cto. 1 (US$):",
+                    min_value=0.0,
+                    step=100.0,
+                    format="%.2f",
+                    help="Si es > 0, reemplaza el cálculo automático y queda guardado en BD.",
+                    key=key_man1_t,
+                    on_change=limpiar_descarga,
+                    args=("pdf_todos_ag_bytes", "pdf_todos_ag_nombre"),
+                )
+            with col_pot_t5:
                 st.metric("Tarifa Cargo Potencia 6GPANAM", f"${TARIFA_POTENCIA_6GPANAM_USD_MW_MES:,.2f} / MW-mes")
 
-            col_pot2_t1, col_pot2_t2, col_pot2_t3, col_pot2_t4 = st.columns([1.1, 1.3, 1.2, 1.2])
+            col_pot2_t1, col_pot2_t2, col_pot2_t3, col_pot2_t4, col_pot2_t5 = st.columns([1.0, 1.15, 1.05, 1.25, 1.15])
             with col_pot2_t1:
                 mw_base_2_t_ag = st.number_input(
                     "MW Base Contrato 2 (6GPANAM):",
@@ -2390,7 +2459,53 @@ with tab_reportes:
                     args=("pdf_todos_ag_bytes", "pdf_todos_ag_nombre"),
                 )
             with col_pot2_t4:
+                monto_manual_2_t_ag = st.number_input(
+                    "Monto Potencia Manual Cto. 2 (US$):",
+                    min_value=0.0,
+                    step=100.0,
+                    format="%.2f",
+                    help="Si es > 0, reemplaza el cálculo automático y queda guardado en BD.",
+                    key=key_man2_t,
+                    on_change=limpiar_descarga,
+                    args=("pdf_todos_ag_bytes", "pdf_todos_ag_nombre"),
+                )
+            with col_pot2_t5:
                 st.markdown("<br>", unsafe_allow_html=True)
+                if st.button(
+                    "💾 Guardar Potencia en BD",
+                    key="btn_guardar_pot_manual_t_ag",
+                    use_container_width=True,
+                ):
+                    c_save_pot_t = obtener_conexion()
+                    try:
+                        asegurar_esquema(c_save_pot_t)
+                        guardar_potencia_manual_agente(
+                            conn=c_save_pot_t,
+                            anio=anio_t_ag,
+                            mes=mes_t_ag,
+                            codigo_agente=ag_pot_cons_ref,
+                            punto_medida=pto_medida_1_t_ag,
+                            monto_potencia_usd=monto_manual_1_t_ag if monto_manual_1_t_ag > 0 else None,
+                            mw_base=mw_base_1_t_ag,
+                            horas_disponibles=horas_disp_1_t_ag,
+                        )
+                        guardar_potencia_manual_agente(
+                            conn=c_save_pot_t,
+                            anio=anio_t_ag,
+                            mes=mes_t_ag,
+                            codigo_agente=ag_pot_cons_ref,
+                            punto_medida=pto_medida_2_t_ag,
+                            monto_potencia_usd=monto_manual_2_t_ag if monto_manual_2_t_ag > 0 else None,
+                            mw_base=mw_base_2_t_ag,
+                            horas_disponibles=horas_disp_2_t_ag,
+                        )
+                    finally:
+                        c_save_pot_t.close()
+                    limpiar_descarga("pdf_todos_ag_bytes", "pdf_todos_ag_nombre")
+                    limpiar_descarga("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre")
+                    st.success("✅ Montos de potencia guardados en la base de datos.")
+                    st.rerun()
+
                 if st.button("🔄 Recalcular Horas BD", key="btn_recalc_horas_t_ag", use_container_width=True):
                     cargar_horas_potencia_bd_cache.clear()
                     st.session_state.pop(key_h1_t, None)
@@ -2414,6 +2529,26 @@ with tab_reportes:
                         except Exception:
                             pass
                         asegurar_esquema(c_ta_pdf)
+                        guardar_potencia_manual_agente(
+                            conn=c_ta_pdf,
+                            anio=anio_t_ag,
+                            mes=mes_t_ag,
+                            codigo_agente=ag_pot_cons_ref,
+                            punto_medida=pto_medida_1_t_ag,
+                            monto_potencia_usd=monto_manual_1_t_ag if monto_manual_1_t_ag > 0 else None,
+                            mw_base=mw_base_1_t_ag,
+                            horas_disponibles=horas_disp_1_t_ag,
+                        )
+                        guardar_potencia_manual_agente(
+                            conn=c_ta_pdf,
+                            anio=anio_t_ag,
+                            mes=mes_t_ag,
+                            codigo_agente=ag_pot_cons_ref,
+                            punto_medida=pto_medida_2_t_ag,
+                            monto_potencia_usd=monto_manual_2_t_ag if monto_manual_2_t_ag > 0 else None,
+                            mw_base=mw_base_2_t_ag,
+                            horas_disponibles=horas_disp_2_t_ag,
+                        )
                         ruta_pdf_ta = _llamar_pdf_mensual_todos_seguro(
                             conn=c_ta_pdf,
                             anio=anio_t_ag,
@@ -2427,6 +2562,8 @@ with tab_reportes:
                             mw_base_2=mw_base_2_t_ag,
                             horas_disp_2=horas_disp_2_t_ag,
                             pto_2=pto_medida_2_t_ag,
+                            monto_manual_1=monto_manual_1_t_ag,
+                            monto_manual_2=monto_manual_2_t_ag,
                         )
                     finally:
                         c_ta_pdf.close()
@@ -2492,6 +2629,8 @@ with tab_reportes:
                         punto_medida_2=pto_medida_2_t_ag,
                         horas_totales_mes=horas_tot_t_ag,
                         prefijo_agente="3DENEE" if "3DENEE" in [limpiar_codigo(a).upper() for a in ags_cons_sel] else None,
+                        monto_manual_1=monto_manual_1_t_ag,
+                        monto_manual_2=monto_manual_2_t_ag,
                     )
 
                     df_t_prev = pd.concat(
