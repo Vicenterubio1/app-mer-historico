@@ -111,7 +111,6 @@ def _normalizar_hora_corta(val):
     s = _limpiar_str(val)
     if not s:
         return "00"
-    # Eliminar prefijo de fecha ISO o DD/MM/YYYY si viene incluido
     s_sin_fecha = re.sub(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}[\sT]*", "", s)
     s_sin_fecha = re.sub(r"^\d{1,2}[-/]\d{1,2}[-/]\d{2,4}[\sT]*", "", s_sin_fecha).strip()
 
@@ -247,6 +246,150 @@ def _asegurar_columnas_mensual(conn):
         cur.close()
 
 
+def asegurar_tabla_potencia_manual(conn):
+    """Crea la tabla para guardar ajustes manuales de Cargo por Potencia por mes, agente y nodo."""
+    try:
+        conn.rollback()
+    except Exception:
+        pass
+    tbl_pot = _tbl(conn, "config_potencia_mensual_agente")
+    cur = conn.cursor()
+    try:
+        ejecutar_sql(
+            cur,
+            f"""
+            CREATE TABLE IF NOT EXISTS {tbl_pot} (
+                anio INTEGER NOT NULL,
+                mes INTEGER NOT NULL,
+                codigo_agente TEXT NOT NULL,
+                punto_medida TEXT NOT NULL,
+                monto_potencia_usd REAL,
+                mw_base REAL,
+                horas_disponibles REAL,
+                actualizado_en TEXT,
+                PRIMARY KEY (anio, mes, codigo_agente, punto_medida)
+            )
+            """,
+        )
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    finally:
+        cur.close()
+
+
+def obtener_potencia_manual_agente(conn, anio, mes, codigo_agente):
+    """Devuelve {punto_medida: {'monto_potencia_usd': ..., 'mw_base': ..., 'horas_disponibles': ...}}."""
+    asegurar_tabla_potencia_manual(conn)
+    tbl_pot = _tbl(conn, "config_potencia_mensual_agente")
+    ag_cod = _limpiar_str(codigo_agente).upper()
+    if not ag_cod:
+        return {}
+    try:
+        df = ejecutar_consulta_df(
+            f"""
+            SELECT UPPER(TRIM(punto_medida)) AS punto_medida,
+                   monto_potencia_usd,
+                   mw_base,
+                   horas_disponibles
+            FROM {tbl_pot}
+            WHERE anio = ? AND mes = ? AND UPPER(TRIM(codigo_agente)) = ?
+            """,
+            conn,
+            params=[int(anio), int(mes), ag_cod],
+        )
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return {}
+
+    res = {}
+    if not df.empty:
+        for _, r in df.iterrows():
+            pto = _limpiar_str(r.get("punto_medida")).upper()
+            if not pto:
+                continue
+            m_val = r.get("monto_potencia_usd")
+            res[pto] = {
+                "monto_potencia_usd": float(m_val) if m_val is not None and not pd.isna(m_val) else None,
+                "mw_base": float(r.get("mw_base")) if r.get("mw_base") is not None and not pd.isna(r.get("mw_base")) else None,
+                "horas_disponibles": float(r.get("horas_disponibles")) if r.get("horas_disponibles") is not None and not pd.isna(r.get("horas_disponibles")) else None,
+            }
+    return res
+
+
+def guardar_potencia_manual_agente(
+    conn,
+    anio,
+    mes,
+    codigo_agente,
+    punto_medida,
+    monto_potencia_usd=None,
+    mw_base=None,
+    horas_disponibles=None,
+):
+    """Guarda o actualiza en BD el monto manual de potencia; si es None o <= 0 elimina el override."""
+    asegurar_tabla_potencia_manual(conn)
+    tbl_pot = _tbl(conn, "config_potencia_mensual_agente")
+    ag_cod = _limpiar_str(codigo_agente).upper()
+    pto = _limpiar_str(punto_medida).upper()
+    if not ag_cod or not pto:
+        return
+
+    cur = conn.cursor()
+    try:
+        if monto_potencia_usd is None or float(monto_potencia_usd) <= 0.0:
+            ejecutar_sql(
+                cur,
+                f"""
+                DELETE FROM {tbl_pot}
+                WHERE anio = ? AND mes = ? AND UPPER(TRIM(codigo_agente)) = ? AND UPPER(TRIM(punto_medida)) = ?
+                """,
+                (int(anio), int(mes), ag_cod, pto),
+            )
+        else:
+            ahora_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            ejecutar_sql(
+                cur,
+                f"""
+                INSERT INTO {tbl_pot} (
+                    anio, mes, codigo_agente, punto_medida,
+                    monto_potencia_usd, mw_base, horas_disponibles, actualizado_en
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (anio, mes, codigo_agente, punto_medida) DO UPDATE SET
+                    monto_potencia_usd = excluded.monto_potencia_usd,
+                    mw_base = excluded.mw_base,
+                    horas_disponibles = excluded.horas_disponibles,
+                    actualizado_en = excluded.actualizado_en
+                """,
+                (
+                    int(anio),
+                    int(mes),
+                    ag_cod,
+                    pto,
+                    float(monto_potencia_usd),
+                    float(mw_base) if mw_base is not None else None,
+                    float(horas_disponibles) if horas_disponibles is not None else None,
+                    ahora_str,
+                ),
+            )
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        cur.close()
+
+
 def _obtener_mapa_agentes(conn):
     mapa = {
         _limpiar_str(cod).upper(): _limpiar_str(nom)
@@ -359,7 +502,6 @@ def _resolver_precio_registro_mensual(tipo, contraparte, punto, fecha_str, hora_
                 if (v, fecha_str, hk) in p_fh:
                     return float(p_fh[(v, fecha_str, hk)] or 0.0)
 
-    # Solo usar respaldo por hora si esa fecha no tiene registros explícitos para el nodo
     tiene_fecha_explicita = any(fecha_str in fechas_nodo.get(v, ()) for v in vars_nodo)
     if not tiene_fecha_explicita:
         for v in vars_nodo:
@@ -396,17 +538,39 @@ def _formatear_fecha_corta_es(fecha_iso):
     return f"{dt.day:02d}-{MESES_CORTO_ES[dt.month]}-{str(dt.year)[2:]}"
 
 
-def _calcular_potencia_nodo(conn, anio, mes, codigo_nodo, mw_base=0.0, horas_disponibles=None):
+def _calcular_potencia_nodo(
+    conn,
+    anio,
+    mes,
+    codigo_nodo,
+    mw_base=0.0,
+    horas_disponibles=None,
+    monto_manual_usd=None,
+    codigo_agente=None,
+):
     """
-    Calcula automáticamente el cargo por potencia del mes desde BD integrando
-    REDUCCION-CONTRATOS, TCP y ofertas sobre la potencia base (`mw_base`).
-    Si se especifica `horas_disponibles`, respeta ese valor manual.
+    Calcula el cargo por potencia del mes:
+    1. Si existe `monto_manual_usd > 0` (por parámetro o guardado en BD), usa ese monto exacto.
+    2. Si se especifica `horas_disponibles`, calcula con esas horas.
+    3. Caso contrario, calcula automáticamente desde BD.
     """
     anio_i = int(anio)
     mes_i = int(mes)
     horas_tot = float(calendar.monthrange(anio_i, mes_i)[1] * 24)
     mw_b = float(mw_base or 0.0)
     tarifa = float(TARIFA_POTENCIA_6GPANAM)
+
+    monto_eff = monto_manual_usd
+    if (monto_eff is None or float(monto_eff) <= 0.0) and codigo_agente:
+        overrides = obtener_potencia_manual_agente(conn, anio_i, mes_i, codigo_agente)
+        reg_ov = overrides.get(_limpiar_str(codigo_nodo).upper())
+        if reg_ov and reg_ov.get("monto_potencia_usd") and float(reg_ov["monto_potencia_usd"]) > 0.0:
+            monto_eff = float(reg_ov["monto_potencia_usd"])
+
+    if monto_eff is not None and float(monto_eff) > 0.0:
+        total_usd = float(monto_eff)
+        mw_pagar = (total_usd / tarifa) if tarifa > 0 else 0.0
+        return mw_pagar, tarifa, total_usd
 
     if horas_disponibles is not None:
         horas_disp = max(0.0, min(float(horas_disponibles), horas_tot))
@@ -702,14 +866,16 @@ def generar_pdf_mensual_agente_cnd(
     mw_base_3183_012=30.0,
     horas_disp_3183_012=None,
     punto_medida_3183_012="3_3183_012",
+    monto_manual_3183_012=None,
     mw_base_3310_006=20.0,
     horas_disp_3310_006=None,
     punto_medida_3310_006="3_3310_006",
+    monto_manual_3310_006=None,
 ):
     """
     Genera el PDF institucional mensual condensado por día (01 al cierre del mes)
     para el agente seleccionado, con fila única de Cargo por Potencia y unidades
-    explícitas calculadas desde BD.
+    explícitas calculadas desde BD o con monto manual guardado.
     """
     datos = construir_datos_mensuales_agente(conn, anio, mes, codigo_agente)
     anio = datos["anio"]
@@ -971,12 +1137,12 @@ def generar_pdf_mensual_agente_cnd(
     pto_2 = _limpiar_str(punto_medida_3310_006).upper() or "3_3310_006"
 
     nodos_potencia = [
-        (mw_base_3183_012, horas_disp_3183_012, pto_1, ("COPAN", "3_3183_012")),
-        (mw_base_3310_006, horas_disp_3310_006, pto_2, ("PRADOS", "3_3310_006")),
+        (mw_base_3183_012, horas_disp_3183_012, pto_1, monto_manual_3183_012, ("COPAN", "3_3183_012")),
+        (mw_base_3310_006, horas_disp_3310_006, pto_2, monto_manual_3310_006, ("PRADOS", "3_3310_006")),
     ]
 
     indices_usados = set()
-    for idx_n, (mw_b, h_d, cod_nodo, aliases) in enumerate(nodos_potencia):
+    for idx_n, (mw_b, h_d, cod_nodo, monto_man, aliases) in enumerate(nodos_potencia):
         mw_pagar, valor_unit, total_pot_usd = _calcular_potencia_nodo(
             conn=conn,
             anio=anio,
@@ -984,6 +1150,8 @@ def generar_pdf_mensual_agente_cnd(
             codigo_nodo=cod_nodo,
             mw_base=mw_b,
             horas_disponibles=h_d,
+            monto_manual_usd=monto_man,
+            codigo_agente=ag_cod,
         )
 
         idx_match = _buscar_indice_contrato_nodo(compras_cont, cod_nodo, aliases=aliases)
