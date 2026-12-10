@@ -203,6 +203,21 @@ def normalizar_hora(val):
     return None
 
 
+def _limpiar_numero_moneda(val):
+    """Convierte valores como '$119.58', '1,300.00' o floats a float limpio."""
+    if val is None or pd.isna(val):
+        return np.nan
+    if isinstance(val, (int, float, np.number)):
+        return float(val)
+    s = str(val).strip()
+    if not s or s.lower() in ("nan", "none", "null", "-"):
+        return np.nan
+    s = re.sub(r"[^\d.\-]", "", s)
+    if not s or s in (".", "-"):
+        return np.nan
+    return pd.to_numeric(s, errors="coerce")
+
+
 def _buscar_col_exante(columnas):
     """Busca específicamente la columna de Precio Exante (evitando 'Precio Ofertado')."""
     for c in columnas:
@@ -246,7 +261,7 @@ def parsear_hoja_pexante(xl, fecha_op):
             if not nodo or not nodo[0].isdigit():
                 continue
             for col_orig, h_str in cols_horas.items():
-                val = pd.to_numeric(row[col_orig], errors="coerce")
+                val = _limpiar_numero_moneda(row[col_orig])
                 if pd.notna(val):
                     registros.append({
                         "fecha_operacion": fecha_op,
@@ -261,7 +276,7 @@ def parsear_hoja_pexante(xl, fecha_op):
             for _, row in df.iterrows():
                 nodo = limpiar_codigo(row[col_nodo])
                 h_str = normalizar_hora(row[col_per])
-                val = pd.to_numeric(row[col_pre], errors="coerce")
+                val = _limpiar_numero_moneda(row[col_pre])
                 if nodo and nodo[0].isdigit() and h_str and pd.notna(val):
                     registros.append({
                         "fecha_operacion": fecha_op,
@@ -350,10 +365,10 @@ def parsear_hoja_tcp(xl, fecha_op, pais):
             "agente_contraparte": cp_txt,
             "punto_medida_contraparte": pm_cp_txt,
             "tipo_transaccion": tipo_tr,
-            "mw_requerida": float(pd.to_numeric(row[c_req], errors="coerce") or 0.0) if c_req else 0.0,
-            "mw_declarada": float(pd.to_numeric(row[c_dec], errors="coerce") or 0.0) if c_dec else 0.0,
-            "precio_exante": float(pd.to_numeric(row[c_pre], errors="coerce") or 0.0) if c_pre else 0.0,
-            "mw_predespachados": float(pd.to_numeric(row[c_pred], errors="coerce") or 0.0),
+            "mw_requerida": float(_limpiar_numero_moneda(row[c_req]) if c_req else 0.0) if pd.notna(_limpiar_numero_moneda(row[c_req]) if c_req else 0.0) else 0.0,
+            "mw_declarada": float(_limpiar_numero_moneda(row[c_dec]) if c_dec else 0.0) if pd.notna(_limpiar_numero_moneda(row[c_dec]) if c_dec else 0.0) else 0.0,
+            "precio_exante": float(_limpiar_numero_moneda(row[c_pre]) if c_pre else 0.0) if pd.notna(_limpiar_numero_moneda(row[c_pre]) if c_pre else 0.0) else 0.0,
+            "mw_predespachados": float(_limpiar_numero_moneda(row[c_pred]) if c_pred else 0.0) if pd.notna(_limpiar_numero_moneda(row[c_pred]) if c_pred else 0.0) else 0.0,
         })
 
     return pd.DataFrame(registros)
@@ -403,6 +418,11 @@ def parsear_hoja_top(xl, fecha_op, pais):
         val_pm = row[c_pm] if c_pm else ""
         pm_txt = "" if pd.isna(val_pm) else str(val_pm).strip()
 
+        pr_val = _limpiar_numero_moneda(row[c_pre]) if c_pre else np.nan
+        req_val = _limpiar_numero_moneda(row[c_req]) if c_req else 0.0
+        dec_val = _limpiar_numero_moneda(row[c_dec]) if c_dec else 0.0
+        pred_val = _limpiar_numero_moneda(row[c_pred]) if c_pred else 0.0
+
         registros.append({
             "fecha_operacion": fecha_op,
             "fecha_hora": f"{fecha_op} {h_str}:00:00",
@@ -411,10 +431,10 @@ def parsear_hoja_top(xl, fecha_op, pais):
             "codigo_agente": ag,
             "punto_medida": pm_txt,
             "tipo_transaccion": tipo_tr,
-            "mw_requerida": float(pd.to_numeric(row[c_req], errors="coerce") or 0.0) if c_req else 0.0,
-            "mw_declarada": float(pd.to_numeric(row[c_dec], errors="coerce") or 0.0) if c_dec else 0.0,
-            "precio_exante": float(pd.to_numeric(row[c_pre], errors="coerce") or 0.0) if c_pre else 0.0,
-            "mw_predespachados": float(pd.to_numeric(row[c_pred], errors="coerce") or 0.0),
+            "mw_requerida": float(req_val) if pd.notna(req_val) else 0.0,
+            "mw_declarada": float(dec_val) if pd.notna(dec_val) else 0.0,
+            "precio_exante": float(pr_val) if pd.notna(pr_val) else 0.0,
+            "mw_predespachados": float(pred_val) if pd.notna(pred_val) else 0.0,
         })
 
     return pd.DataFrame(registros)
@@ -447,9 +467,12 @@ def parsear_hoja_rtr(xl, fecha_op):
     registros = []
     for _, row in df.iterrows():
         h_str = normalizar_hora(row[c_per])
-        f_mer = pd.to_numeric(row[c_fmer], errors="coerce")
+        f_mer = _limpiar_numero_moneda(row[c_fmer])
         if not h_str or pd.isna(f_mer):
             continue
+
+        p_mer = _limpiar_numero_moneda(row[c_pmer]) if c_pmer else 0.0
+        f_nac = _limpiar_numero_moneda(row[c_fnac]) if c_fnac else 0.0
 
         registros.append({
             "fecha_operacion": fecha_op,
@@ -458,8 +481,8 @@ def parsear_hoja_rtr(xl, fecha_op):
             "bus_j": limpiar_codigo(row[c_bj]) if c_bj else "",
             "ckt": str(row[c_ckt] or "").strip() if c_ckt else "",
             "flujo_mer_mw": float(f_mer),
-            "perdidas_mer_mw": float(pd.to_numeric(row[c_pmer], errors="coerce") or 0.0) if c_pmer else 0.0,
-            "flujo_nacional_mw": float(pd.to_numeric(row[c_fnac], errors="coerce") or 0.0) if c_fnac else 0.0,
+            "perdidas_mer_mw": float(p_mer) if pd.notna(p_mer) else 0.0,
+            "flujo_nacional_mw": float(f_nac) if pd.notna(f_nac) else 0.0,
         })
 
     return pd.DataFrame(registros)
