@@ -305,10 +305,74 @@ def _obtener_mapa_precios_ofertas_diario(conn, fecha_str):
     return _indexar_ofertas_por_nodo(por_fh_raw, por_h_raw)
 
 
+def _obtener_mapa_precios_exante_diario(conn, fecha_str):
+    """Obtiene precios ex-ante horarios por nodo y hora para respaldo de oportunidad."""
+    por_nodo_hora = {}
+    por_hora = {}
+    try:
+        tbl_pex = "mer.fact_precios_exante" if es_postgres(conn) else "fact_precios_exante"
+        df_pex = ejecutar_consulta_df(
+            f"""
+            SELECT COALESCE(
+                       NULLIF(SUBSTR(TRIM(CAST(fecha_hora AS TEXT)), 12, 2), ''),
+                       ''
+                   ) AS hora_str,
+                   CAST(fecha_hora AS TEXT) AS fecha_hora_raw,
+                   TRIM(CAST(codigo_nodo AS TEXT)) AS nodo,
+                   precio_exante_usd AS precio
+            FROM {tbl_pex}
+            WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) = ?
+            """,
+            conn,
+            params=[fecha_str],
+        )
+        if not df_pex.empty:
+            for _, r in df_pex.iterrows():
+                h_full = _normalizar_hora_hh00(r.get("hora_str")) or _normalizar_hora_hh00(r.get("fecha_hora_raw"))
+                if not h_full:
+                    continue
+                pr = _a_float(r.get("precio"), 0.0)
+                if abs(pr) <= 1e-9:
+                    continue
+                nd = _limpiar_str(r.get("nodo"))
+                if nd:
+                    por_nodo_hora[(nd, h_full)] = pr
+                    for parte in nd.replace("-", "_").split("_"):
+                        p_c = _limpiar_str(parte)
+                        if p_c:
+                            por_nodo_hora.setdefault((p_c, h_full), pr)
+                por_hora.setdefault(h_full, []).append(pr)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+
+    prom_hora = {h: (sum(v) / len(v)) for h, v in por_hora.items() if v}
+    return {"por_nodo_hora": por_nodo_hora, "prom_hora": prom_hora}
+
+
+def _resolver_precio_exante_oportunidad(nodo_raw, punto_raw, hora_full, precio_guardado, pex_map):
+    """Prioriza el precio ex-ante registrado en TOP/PEXANTE y nunca usa precio ofertado."""
+    pr_val = _a_float(precio_guardado, 0.0)
+    if abs(pr_val) > 1e-9:
+        return pr_val
+
+    pnh = pex_map.get("por_nodo_hora") or {}
+    for candidato in (nodo_raw, punto_raw):
+        c_limpio = _limpiar_str(candidato)
+        if c_limpio and (c_limpio, hora_full) in pnh:
+            return _a_float(pnh[(c_limpio, hora_full)], 0.0)
+        for parte in c_limpio.replace("-", "_").split("_"):
+            p_c = _limpiar_str(parte)
+            if p_c and (p_c, hora_full) in pnh:
+                return _a_float(pnh[(p_c, hora_full)], 0.0)
+
+    return _a_float((pex_map.get("prom_hora") or {}).get(hora_full, 0.0), 0.0)
+
+
 def _resolver_precio_item(item, hora_str, fecha_str, precios_contratos, mapa_ofertas_bd, mapa_asociaciones):
-    """
-    Resuelve el precio horario exacto en US$/MWh para un contrato en una hora dada.
-    """
+    """Resuelve el precio horario exacto en US$/MWh para un contrato en una hora dada."""
     h_full = _normalizar_hora_hh00(hora_str) or "00:00"
     h_raw = h_full[:2]
     tipo = _sin_tildes(_limpiar_str(item.get("tipo"))).lower()
@@ -402,10 +466,8 @@ def _formatear_fecha_larga_es(fecha_iso):
 
 def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios_contratos=None):
     """
-    Construye la estructura horaria (00:00 a 23:00) de un agente para una fecha operativa:
-    - Contratos agrupados por (tipo_transaccion ['r'|'i'], agente_contraparte, punto_medida),
-      incluyendo MWh, precio (US$/MWh) y monto (Total US$) por hora
-    - Compras y Ventas de Oportunidad (MWh, US$/MWh, Total US$), incluyendo flexibilidad de ENEE
+    Construye la estructura horaria (00:00 a 23:00) de un agente para una fecha operativa,
+    valorando las transacciones de oportunidad estrictamente con Precio Ex-Ante.
     """
     _asegurar_columnas_diario(conn)
 
@@ -414,6 +476,7 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
     mapa_ag = _obtener_mapa_agentes(conn)
     mapa_ofertas_bd = _obtener_mapa_precios_ofertas_diario(conn, fecha_str)
     mapa_asociaciones = obtener_mapa_asociaciones_ofertas(conn)
+    pex_map = _obtener_mapa_precios_exante_diario(conn, fecha_str)
     nombre_agente = mapa_ag.get(ag_cod) or ag_cod
     es_enee = "ENEE" in ag_cod
 
@@ -432,6 +495,8 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
                        TRIM(COALESCE(punto_medida, '')) AS punto,
                        UPPER(TRIM(COALESCE(tipo_contrato, ''))) AS tipo_contrato,
                        LOWER(TRIM(COALESCE(tipo_oferta, ''))) AS tipo_oferta,
+                       TRIM(COALESCE(codigo_nodo, '')) AS nodo,
+                       COALESCE(precio_exante, 0.0) AS precio_exante,
                        COALESCE(mw_predespachados, 0.0) AS mwh
                 FROM mer.fact_contratos_tcp
                 WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) = ?
@@ -445,6 +510,8 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
                        ) AS hora_str,
                        CAST(fecha_hora AS TEXT) AS fecha_hora_raw,
                        LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
+                       TRIM(COALESCE(codigo_nodo, '')) AS nodo,
+                       TRIM(COALESCE(punto_medida, '')) AS punto,
                        COALESCE(precio_exante, 0.0) AS precio,
                        COALESCE(mw_predespachados, 0.0) AS mwh
                 FROM mer.fact_oportunidad_top
@@ -464,6 +531,8 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
                        TRIM(COALESCE(punto_medida, '')) AS punto,
                        UPPER(TRIM(COALESCE(tipo_contrato, ''))) AS tipo_contrato,
                        LOWER(TRIM(COALESCE(tipo_oferta, ''))) AS tipo_oferta,
+                       TRIM(COALESCE(codigo_nodo, '')) AS nodo,
+                       COALESCE(precio_exante, 0.0) AS precio_exante,
                        COALESCE(mw_predespachados, 0.0) AS mwh
                 FROM fact_contratos_tcp
                 WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) = ?
@@ -477,6 +546,8 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
                        ) AS hora_str,
                        CAST(fecha_hora AS TEXT) AS fecha_hora_raw,
                        LOWER(TRIM(COALESCE(tipo_transaccion, ''))) AS tipo,
+                       TRIM(COALESCE(codigo_nodo, '')) AS nodo,
+                       TRIM(COALESCE(punto_medida, '')) AS punto,
                        COALESCE(precio_exante, 0.0) AS precio,
                        COALESCE(mw_predespachados, 0.0) AS mwh
                 FROM fact_oportunidad_top
@@ -500,6 +571,8 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
                 "punto",
                 "tipo_contrato",
                 "tipo_oferta",
+                "nodo",
+                "precio_exante",
                 "mwh",
             ]
         )
@@ -512,7 +585,7 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
         except Exception:
             pass
         df_top = pd.DataFrame(
-            columns=["hora_str", "fecha_hora_raw", "tipo", "precio", "mwh"]
+            columns=["hora_str", "fecha_hora_raw", "tipo", "nodo", "punto", "precio", "mwh"]
         )
 
     contratos_map = {}
@@ -532,13 +605,23 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
             tipo = _limpiar_str(r.get("tipo")).lower()
             cp = _limpiar_str(r.get("contraparte")).upper() or "SIN_CP"
             punto = _limpiar_str(r.get("punto")).upper()
+            nodo = _limpiar_str(r.get("nodo"))
             t_cont = _limpiar_str(r.get("tipo_contrato")).upper()
             t_of = _limpiar_str(r.get("tipo_oferta")).lower()
             mwh = _a_float(r.get("mwh"), 0.0)
 
             es_flex = es_enee and tipo == "i" and t_cont == "CNFFF" and t_of == "o.i. flexibilidad"
             if es_flex:
-                op_venta_mwh[hora] += abs(mwh)
+                flex_mwh = abs(mwh)
+                pr_ex = _resolver_precio_exante_oportunidad(
+                    nodo_raw=nodo,
+                    punto_raw=punto,
+                    hora_full=hora,
+                    precio_guardado=r.get("precio_exante"),
+                    pex_map=pex_map,
+                )
+                op_venta_mwh[hora] += flex_mwh
+                op_venta_monto[hora] += flex_mwh * pr_ex
                 continue
 
             if tipo not in ("r", "i"):
@@ -567,8 +650,14 @@ def construir_datos_diarios_agente(conn, fecha_operacion, codigo_agente, precios
 
             tipo = _limpiar_str(r.get("tipo")).lower()
             mwh = _a_float(r.get("mwh"), 0.0)
-            precio = _a_float(r.get("precio"), 0.0)
-            monto = mwh * precio
+            precio_ex = _resolver_precio_exante_oportunidad(
+                nodo_raw=r.get("nodo"),
+                punto_raw=r.get("punto"),
+                hora_full=hora,
+                precio_guardado=r.get("precio"),
+                pex_map=pex_map,
+            )
+            monto = mwh * precio_ex
 
             if tipo == "r":
                 op_compra_mwh[hora] += mwh
