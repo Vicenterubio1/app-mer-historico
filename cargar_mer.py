@@ -46,8 +46,13 @@ PREFIJO_PAIS = {
 
 
 def limpiar_codigo(val):
-    if val is None or pd.isna(val):
+    if val is None:
         return ""
+    try:
+        if pd.isna(val):
+            return ""
+    except Exception:
+        pass
     s = str(val).strip()
     if s.lower() in ("nan", "none", "null", "<na>"):
         return ""
@@ -87,6 +92,21 @@ def _tabla_calificada(conn, tabla: str) -> str:
 def _asegurar_sp_cursor(conn, cur):
     if es_postgres(conn):
         cur.execute(f"SET search_path TO {ESQUEMA_PG}, public;")
+
+
+def _leer_hoja_con_encabezado(xl, nombre_hoja, palabras_clave):
+    """Lee una hoja una sola vez y aplica la fila de encabezado detectada."""
+    df_raw = pd.read_excel(xl, sheet_name=nombre_hoja, header=None)
+    if df_raw.empty:
+        return None
+    hdr_idx = detectar_fila_encabezado(df_raw, palabras_clave)
+    if hdr_idx is None:
+        return None
+    headers = [str(c).strip() for c in df_raw.iloc[hdr_idx].tolist()]
+    df = df_raw.iloc[hdr_idx + 1 :].copy()
+    df.columns = headers
+    df.reset_index(drop=True, inplace=True)
+    return df
 
 
 def asegurar_columnas_extra(conn):
@@ -187,8 +207,13 @@ def detectar_fila_encabezado(df_raw, palabras_clave):
 
 
 def normalizar_hora(val):
-    if val is None or pd.isna(val):
+    if val is None:
         return None
+    try:
+        if pd.isna(val):
+            return None
+    except Exception:
+        pass
     s = str(val).strip()
     if s.endswith(".0"):
         s = s[:-2]
@@ -205,8 +230,13 @@ def normalizar_hora(val):
 
 def _limpiar_numero_moneda(val):
     """Convierte valores como '$119.58', '1,300.00' o floats a float limpio."""
-    if val is None or pd.isna(val):
+    if val is None:
         return np.nan
+    try:
+        if pd.isna(val):
+            return np.nan
+    except Exception:
+        pass
     if isinstance(val, (int, float, np.number)):
         return float(val)
     s = str(val).strip()
@@ -236,19 +266,14 @@ def parsear_hoja_pexante(xl, fecha_op):
     if not hoja:
         return pd.DataFrame()
 
-    df_raw = pd.read_excel(xl, sheet_name=hoja, header=None)
-    hdr_idx = detectar_fila_encabezado(df_raw, ["nodo"])
-    if hdr_idx is None:
+    df = _leer_hoja_con_encabezado(xl, hoja, ["nodo"])
+    if df is None or df.empty:
         return pd.DataFrame()
-
-    df = pd.read_excel(xl, sheet_name=hoja, header=hdr_idx)
-    df.columns = [str(c).strip() for c in df.columns]
 
     col_nodo = next((c for c in df.columns if "nodo" in c.lower()), None)
     if not col_nodo:
         return pd.DataFrame()
 
-    registros = []
     cols_horas = {}
     for c in df.columns:
         h_norm = normalizar_hora(c)
@@ -256,36 +281,48 @@ def parsear_hoja_pexante(xl, fecha_op):
             cols_horas[c] = h_norm
 
     if len(cols_horas) >= 12:
-        for _, row in df.iterrows():
-            nodo = limpiar_codigo(row[col_nodo])
-            if not nodo or not nodo[0].isdigit():
-                continue
-            for col_orig, h_str in cols_horas.items():
-                val = _limpiar_numero_moneda(row[col_orig])
-                if pd.notna(val):
-                    registros.append({
-                        "fecha_operacion": fecha_op,
-                        "fecha_hora": f"{fecha_op} {h_str}:00:00",
-                        "codigo_nodo": nodo,
-                        "precio_exante_usd": float(val),
-                    })
-    else:
-        col_per = next((c for c in df.columns if "periodo" in c.lower() or "hora" in c.lower()), None)
-        col_pre = _buscar_col_exante(df.columns)
-        if col_per and col_pre:
-            for _, row in df.iterrows():
-                nodo = limpiar_codigo(row[col_nodo])
-                h_str = normalizar_hora(row[col_per])
-                val = _limpiar_numero_moneda(row[col_pre])
-                if nodo and nodo[0].isdigit() and h_str and pd.notna(val):
-                    registros.append({
-                        "fecha_operacion": fecha_op,
-                        "fecha_hora": f"{fecha_op} {h_str}:00:00",
-                        "codigo_nodo": nodo,
-                        "precio_exante_usd": float(val),
-                    })
+        nodos_s = df[col_nodo].map(limpiar_codigo)
+        mask_nodo = nodos_s.str.len().gt(0) & nodos_s.str[0].str.isdigit()
+        df_sub = df.loc[mask_nodo].copy()
+        if df_sub.empty:
+            return pd.DataFrame()
+        df_sub["_nodo"] = nodos_s.loc[mask_nodo].values
+        melted = df_sub.melt(
+            id_vars=["_nodo"],
+            value_vars=list(cols_horas.keys()),
+            var_name="_col_h",
+            value_name="_raw_val",
+        )
+        melted["_val"] = melted["_raw_val"].map(_limpiar_numero_moneda)
+        melted = melted.dropna(subset=["_val"])
+        if melted.empty:
+            return pd.DataFrame()
+        melted["_h"] = melted["_col_h"].map(cols_horas)
+        return pd.DataFrame({
+            "fecha_operacion": fecha_op,
+            "fecha_hora": fecha_op + " " + melted["_h"].astype(str) + ":00:00",
+            "codigo_nodo": melted["_nodo"].astype(str),
+            "precio_exante_usd": melted["_val"].astype(float),
+        }).reset_index(drop=True)
 
-    return pd.DataFrame(registros)
+    col_per = next((c for c in df.columns if "periodo" in c.lower() or "hora" in c.lower()), None)
+    col_pre = _buscar_col_exante(df.columns)
+    if not (col_per and col_pre):
+        return pd.DataFrame()
+
+    nodos_s = df[col_nodo].map(limpiar_codigo)
+    horas_s = df[col_per].map(normalizar_hora)
+    vals_s = df[col_pre].map(_limpiar_numero_moneda)
+    mask = nodos_s.str.len().gt(0) & nodos_s.str[0].str.isdigit() & horas_s.notna() & vals_s.notna()
+    if not mask.any():
+        return pd.DataFrame()
+
+    return pd.DataFrame({
+        "fecha_operacion": fecha_op,
+        "fecha_hora": fecha_op + " " + horas_s.loc[mask].astype(str) + ":00:00",
+        "codigo_nodo": nodos_s.loc[mask].astype(str),
+        "precio_exante_usd": vals_s.loc[mask].astype(float),
+    }).reset_index(drop=True)
 
 
 def parsear_hoja_tcp(xl, fecha_op, pais):
@@ -293,13 +330,9 @@ def parsear_hoja_tcp(xl, fecha_op, pais):
     if not hoja:
         return pd.DataFrame()
 
-    df_raw = pd.read_excel(xl, sheet_name=hoja, header=None)
-    hdr_idx = detectar_fila_encabezado(df_raw, ["periodo", "agente"])
-    if hdr_idx is None:
+    df = _leer_hoja_con_encabezado(xl, hoja, ["periodo", "agente"])
+    if df is None or df.empty:
         return pd.DataFrame()
-
-    df = pd.read_excel(xl, sheet_name=hoja, header=hdr_idx)
-    df.columns = [str(c).strip() for c in df.columns]
 
     def buscar_col(candidatos):
         for cand in candidatos:
@@ -332,46 +365,37 @@ def parsear_hoja_tcp(xl, fecha_op, pais):
     if not (c_per and c_ag and c_tipo_tr and c_pred):
         return pd.DataFrame()
 
-    registros = []
-    for _, row in df.iterrows():
-        h_str = normalizar_hora(row[c_per])
-        ag = limpiar_codigo(row[c_ag])
-        tipo_tr = str(row[c_tipo_tr] or "").strip().lower()
-        if not h_str or not ag or tipo_tr not in ("i", "r"):
-            continue
+    horas_s = df[c_per].map(normalizar_hora)
+    ag_s = df[c_ag].map(limpiar_codigo)
+    tipo_s = df[c_tipo_tr].fillna("").astype(str).str.strip().str.lower()
+    mask = horas_s.notna() & ag_s.str.len().gt(0) & tipo_s.isin(["i", "r"])
+    if not mask.any():
+        return pd.DataFrame()
 
-        val_of = row[c_tipo_of] if c_tipo_of else ""
-        tipo_of_txt = "" if pd.isna(val_of) else str(val_of).strip()
+    sub = df.loc[mask]
+    req_num = sub[c_req].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_req else pd.Series(0.0, index=sub.index)
+    dec_num = sub[c_dec].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_dec else pd.Series(0.0, index=sub.index)
+    pre_num = sub[c_pre].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_pre else pd.Series(0.0, index=sub.index)
+    pred_num = sub[c_pred].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_pred else pd.Series(0.0, index=sub.index)
 
-        val_pm = row[c_pm] if c_pm else ""
-        pm_txt = "" if pd.isna(val_pm) else str(val_pm).strip()
-
-        val_pm_cp = row[c_pm_cp] if c_pm_cp else ""
-        pm_cp_txt = "" if pd.isna(val_pm_cp) else str(val_pm_cp).strip()
-
-        val_cp = row[c_cp] if c_cp else ""
-        cp_txt = "" if pd.isna(val_cp) else str(val_cp).strip()
-
-        registros.append({
-            "fecha_operacion": fecha_op,
-            "fecha_hora": f"{fecha_op} {h_str}:00:00",
-            "pais": pais,
-            "codigo_nodo": limpiar_codigo(row[c_nodo]) if c_nodo else "",
-            "codigo_agente": ag,
-            "punto_medida": pm_txt,
-            "codigo_contrato": str(row[c_cont] or "").strip() if c_cont else "",
-            "tipo_contrato": str(row[c_tipo_ct] or "").strip() if c_tipo_ct else "",
-            "tipo_oferta": tipo_of_txt,
-            "agente_contraparte": cp_txt,
-            "punto_medida_contraparte": pm_cp_txt,
-            "tipo_transaccion": tipo_tr,
-            "mw_requerida": float(_limpiar_numero_moneda(row[c_req]) if c_req else 0.0) if pd.notna(_limpiar_numero_moneda(row[c_req]) if c_req else 0.0) else 0.0,
-            "mw_declarada": float(_limpiar_numero_moneda(row[c_dec]) if c_dec else 0.0) if pd.notna(_limpiar_numero_moneda(row[c_dec]) if c_dec else 0.0) else 0.0,
-            "precio_exante": float(_limpiar_numero_moneda(row[c_pre]) if c_pre else 0.0) if pd.notna(_limpiar_numero_moneda(row[c_pre]) if c_pre else 0.0) else 0.0,
-            "mw_predespachados": float(_limpiar_numero_moneda(row[c_pred]) if c_pred else 0.0) if pd.notna(_limpiar_numero_moneda(row[c_pred]) if c_pred else 0.0) else 0.0,
-        })
-
-    return pd.DataFrame(registros)
+    return pd.DataFrame({
+        "fecha_operacion": fecha_op,
+        "fecha_hora": fecha_op + " " + horas_s.loc[mask].astype(str) + ":00:00",
+        "pais": pais,
+        "codigo_nodo": sub[c_nodo].map(limpiar_codigo).astype(str) if c_nodo else "",
+        "codigo_agente": ag_s.loc[mask].astype(str),
+        "punto_medida": sub[c_pm].fillna("").astype(str).str.strip() if c_pm else "",
+        "codigo_contrato": sub[c_cont].fillna("").astype(str).str.strip() if c_cont else "",
+        "tipo_contrato": sub[c_tipo_ct].fillna("").astype(str).str.strip() if c_tipo_ct else "",
+        "tipo_oferta": sub[c_tipo_of].fillna("").astype(str).str.strip() if c_tipo_of else "",
+        "agente_contraparte": sub[c_cp].fillna("").astype(str).str.strip() if c_cp else "",
+        "punto_medida_contraparte": sub[c_pm_cp].fillna("").astype(str).str.strip() if c_pm_cp else "",
+        "tipo_transaccion": tipo_s.loc[mask].values,
+        "mw_requerida": req_num.values,
+        "mw_declarada": dec_num.values,
+        "precio_exante": pre_num.values,
+        "mw_predespachados": pred_num.values,
+    }).reset_index(drop=True)
 
 
 def parsear_hoja_top(xl, fecha_op, pais):
@@ -379,13 +403,9 @@ def parsear_hoja_top(xl, fecha_op, pais):
     if not hoja:
         return pd.DataFrame()
 
-    df_raw = pd.read_excel(xl, sheet_name=hoja, header=None)
-    hdr_idx = detectar_fila_encabezado(df_raw, ["periodo", "agente"])
-    if hdr_idx is None:
+    df = _leer_hoja_con_encabezado(xl, hoja, ["periodo", "agente"])
+    if df is None or df.empty:
         return pd.DataFrame()
-
-    df = pd.read_excel(xl, sheet_name=hoja, header=hdr_idx)
-    df.columns = [str(c).strip() for c in df.columns]
 
     def buscar_col(candidatos):
         for cand in candidatos:
@@ -407,37 +427,32 @@ def parsear_hoja_top(xl, fecha_op, pais):
     if not (c_per and c_ag and c_tipo_tr and c_pred):
         return pd.DataFrame()
 
-    registros = []
-    for _, row in df.iterrows():
-        h_str = normalizar_hora(row[c_per])
-        ag = limpiar_codigo(row[c_ag])
-        tipo_tr = str(row[c_tipo_tr] or "").strip().lower()
-        if not h_str or not ag or tipo_tr not in ("i", "r"):
-            continue
+    horas_s = df[c_per].map(normalizar_hora)
+    ag_s = df[c_ag].map(limpiar_codigo)
+    tipo_s = df[c_tipo_tr].fillna("").astype(str).str.strip().str.lower()
+    mask = horas_s.notna() & ag_s.str.len().gt(0) & tipo_s.isin(["i", "r"])
+    if not mask.any():
+        return pd.DataFrame()
 
-        val_pm = row[c_pm] if c_pm else ""
-        pm_txt = "" if pd.isna(val_pm) else str(val_pm).strip()
+    sub = df.loc[mask]
+    req_num = sub[c_req].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_req else pd.Series(0.0, index=sub.index)
+    dec_num = sub[c_dec].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_dec else pd.Series(0.0, index=sub.index)
+    pre_num = sub[c_pre].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_pre else pd.Series(0.0, index=sub.index)
+    pred_num = sub[c_pred].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_pred else pd.Series(0.0, index=sub.index)
 
-        pr_val = _limpiar_numero_moneda(row[c_pre]) if c_pre else np.nan
-        req_val = _limpiar_numero_moneda(row[c_req]) if c_req else 0.0
-        dec_val = _limpiar_numero_moneda(row[c_dec]) if c_dec else 0.0
-        pred_val = _limpiar_numero_moneda(row[c_pred]) if c_pred else 0.0
-
-        registros.append({
-            "fecha_operacion": fecha_op,
-            "fecha_hora": f"{fecha_op} {h_str}:00:00",
-            "pais": pais,
-            "codigo_nodo": limpiar_codigo(row[c_nodo]) if c_nodo else "",
-            "codigo_agente": ag,
-            "punto_medida": pm_txt,
-            "tipo_transaccion": tipo_tr,
-            "mw_requerida": float(req_val) if pd.notna(req_val) else 0.0,
-            "mw_declarada": float(dec_val) if pd.notna(dec_val) else 0.0,
-            "precio_exante": float(pr_val) if pd.notna(pr_val) else 0.0,
-            "mw_predespachados": float(pred_val) if pd.notna(pred_val) else 0.0,
-        })
-
-    return pd.DataFrame(registros)
+    return pd.DataFrame({
+        "fecha_operacion": fecha_op,
+        "fecha_hora": fecha_op + " " + horas_s.loc[mask].astype(str) + ":00:00",
+        "pais": pais,
+        "codigo_nodo": sub[c_nodo].map(limpiar_codigo).astype(str) if c_nodo else "",
+        "codigo_agente": ag_s.loc[mask].astype(str),
+        "punto_medida": sub[c_pm].fillna("").astype(str).str.strip() if c_pm else "",
+        "tipo_transaccion": tipo_s.loc[mask].values,
+        "mw_requerida": req_num.values,
+        "mw_declarada": dec_num.values,
+        "precio_exante": pre_num.values,
+        "mw_predespachados": pred_num.values,
+    }).reset_index(drop=True)
 
 
 def parsear_hoja_rtr(xl, fecha_op):
@@ -445,13 +460,9 @@ def parsear_hoja_rtr(xl, fecha_op):
     if not hoja:
         return pd.DataFrame()
 
-    df_raw = pd.read_excel(xl, sheet_name=hoja, header=None)
-    hdr_idx = detectar_fila_encabezado(df_raw, ["periodo"])
-    if hdr_idx is None:
+    df = _leer_hoja_con_encabezado(xl, hoja, ["periodo"])
+    if df is None or df.empty:
         return pd.DataFrame()
-
-    df = pd.read_excel(xl, sheet_name=hoja, header=hdr_idx)
-    df.columns = [str(c).strip() for c in df.columns]
 
     c_per = next((c for c in df.columns if "periodo" in c.lower() or "hora" in c.lower()), None)
     c_bi = next((c for c in df.columns if "bus_i" in c.lower() or "bus i" in c.lower() or "desde" in c.lower()), None)
@@ -464,28 +475,26 @@ def parsear_hoja_rtr(xl, fecha_op):
     if not (c_per and c_fmer):
         return pd.DataFrame()
 
-    registros = []
-    for _, row in df.iterrows():
-        h_str = normalizar_hora(row[c_per])
-        f_mer = _limpiar_numero_moneda(row[c_fmer])
-        if not h_str or pd.isna(f_mer):
-            continue
+    horas_s = df[c_per].map(normalizar_hora)
+    fmer_num = df[c_fmer].map(_limpiar_numero_moneda)
+    mask = horas_s.notna() & fmer_num.notna()
+    if not mask.any():
+        return pd.DataFrame()
 
-        p_mer = _limpiar_numero_moneda(row[c_pmer]) if c_pmer else 0.0
-        f_nac = _limpiar_numero_moneda(row[c_fnac]) if c_fnac else 0.0
+    sub = df.loc[mask]
+    pmer_num = sub[c_pmer].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_pmer else pd.Series(0.0, index=sub.index)
+    fnac_num = sub[c_fnac].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_fnac else pd.Series(0.0, index=sub.index)
 
-        registros.append({
-            "fecha_operacion": fecha_op,
-            "fecha_hora": f"{fecha_op} {h_str}:00:00",
-            "bus_i": limpiar_codigo(row[c_bi]) if c_bi else "",
-            "bus_j": limpiar_codigo(row[c_bj]) if c_bj else "",
-            "ckt": str(row[c_ckt] or "").strip() if c_ckt else "",
-            "flujo_mer_mw": float(f_mer),
-            "perdidas_mer_mw": float(p_mer) if pd.notna(p_mer) else 0.0,
-            "flujo_nacional_mw": float(f_nac) if pd.notna(f_nac) else 0.0,
-        })
-
-    return pd.DataFrame(registros)
+    return pd.DataFrame({
+        "fecha_operacion": fecha_op,
+        "fecha_hora": fecha_op + " " + horas_s.loc[mask].astype(str) + ":00:00",
+        "bus_i": sub[c_bi].map(limpiar_codigo).astype(str) if c_bi else "",
+        "bus_j": sub[c_bj].map(limpiar_codigo).astype(str) if c_bj else "",
+        "ckt": sub[c_ckt].fillna("").astype(str).str.strip() if c_ckt else "",
+        "flujo_mer_mw": fmer_num.loc[mask].astype(float).values,
+        "perdidas_mer_mw": pmer_num.values,
+        "flujo_nacional_mw": fnac_num.values,
+    }).reset_index(drop=True)
 
 
 def _insertar_df_en_tabla(conn, cur, tabla, df):
@@ -498,8 +507,7 @@ def _insertar_df_en_tabla(conn, cur, tabla, df):
         tuple(_valor_limpio_sql(x) for x in r)
         for r in df[cols].to_numpy()
     ]
-    insertar_lote(cur, tabla_obj, cols, filas)
-    return len(filas)
+    return insertar_lote(conn, tabla_obj, cols, filas, page_size=1000)
 
 
 def _asegurar_reduccion_cargada(conn, cur, xl, fecha_op, osom, pais):
