@@ -1,269 +1,396 @@
 import os
+import re
 import sqlite3
+from contextlib import contextmanager
 import pandas as pd
 
 try:
-    import streamlit as st
-except ImportError:
-    st = None
-
-try:
     import psycopg2
+    from psycopg2 import pool as pg_pool
     from psycopg2.extras import execute_values
-except ImportError:
+except Exception:
     psycopg2 = None
+    pg_pool = None
     execute_values = None
 
-SQLITE_DB_PATH = "historico_mer.db"
-ESQUEMA_PG = "mer"
+try:
+    import streamlit as st
+except Exception:
+    st = None
+
+ESQUEMA_PG = os.getenv("MER_PG_SCHEMA", "mer")
+RUTA_SQLITE_DEFAULT = os.getenv("MER_SQLITE_PATH", "mer_historico.db")
 
 
-def obtener_database_url() -> str:
-    """Obtiene la URI de PostgreSQL desde st.secrets o variable de entorno."""
-    url = ""
-    if st is not None:
+def _obtener_dsn_pg():
+    url = os.getenv("DATABASE_URL") or os.getenv("SUPABASE_DB_URL") or ""
+    if not url and st is not None:
         try:
-            if "DATABASE_URL" in st.secrets:
-                url = str(st.secrets["DATABASE_URL"]).strip()
+            url = st.secrets.get("DATABASE_URL") or st.secrets.get("SUPABASE_DB_URL") or ""
+            if not url and "postgres" in st.secrets:
+                cfg = st.secrets["postgres"]
+                host = cfg.get("host", "")
+                port = cfg.get("port", 6543)
+                dbname = cfg.get("dbname", "postgres")
+                user = cfg.get("user", "postgres")
+                password = cfg.get("password", "")
+                if host and user:
+                    url = f"postgresql://{user}:{password}@{host}:{port}/{dbname}"
         except Exception:
             pass
-    if not url:
-        url = os.getenv("DATABASE_URL", "").strip()
-    return url
+    return url.strip()
 
 
-def es_postgres(conn=None) -> bool:
-    """Detecta si se trabaja con PostgreSQL por la conexión activa o por configuración."""
-    if conn is not None:
-        return not isinstance(conn, sqlite3.Connection)
-    url = obtener_database_url()
-    return url.startswith("postgres://") or url.startswith("postgresql://")
+def es_postgres(conn) -> bool:
+    if conn is None:
+        return False
+    mod = type(conn).__module__ or ""
+    return "psycopg2" in mod or "postgres" in mod
 
 
-def _aplicar_search_path_pg(conn):
-    if es_postgres(conn):
-        cur = conn.cursor()
+def _convertir_placeholders(sql: str, a_pg: bool) -> str:
+    if not a_pg or "?" not in sql:
+        return sql
+    partes = re.split(r"('(?:''|[^'])*')", sql)
+    for i in range(0, len(partes), 2):
+        partes[i] = partes[i].replace("?", "%s")
+    return "".join(partes)
+
+
+def _crear_pool_pg(dsn: str):
+    if psycopg2 is None or pg_pool is None:
+        raise RuntimeError("psycopg2 no está instalado para conectar a PostgreSQL/Supabase.")
+    minconn = int(os.getenv("MER_PG_POOL_MIN", "1"))
+    maxconn = int(os.getenv("MER_PG_POOL_MAX", "8"))
+    return pg_pool.ThreadedConnectionPool(minconn, maxconn, dsn=dsn, sslmode="require")
+
+
+def _obtener_pool_cacheado(dsn: str):
+    if st is not None and hasattr(st, "cache_resource"):
+        @st.cache_resource(show_spinner=False)
+        def _cached_pool(conn_str: str):
+            return _crear_pool_pg(conn_str)
+        return _cached_pool(dsn)
+    return _crear_pool_pg(dsn)
+
+
+class _ConexionPooledProxy:
+    """Devuelve la conexión al pool en close() sin cerrar el socket físico cada vez."""
+
+    def __init__(self, pool_obj, raw_conn):
+        self._pool = pool_obj
+        self._conn = raw_conn
+        self._closed = False
+
+    def cursor(self, *args, **kwargs):
+        return self._conn.cursor(*args, **kwargs)
+
+    def commit(self):
+        return self._conn.commit()
+
+    def rollback(self):
+        return self._conn.rollback()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
         try:
-            cur.execute(f"SET search_path TO {ESQUEMA_PG}, public;")
-        finally:
-            cur.close()
+            if self._conn.closed:
+                self._pool.putconn(self._conn, close=True)
+            else:
+                try:
+                    self._conn.rollback()
+                except Exception:
+                    pass
+                self._pool.putconn(self._conn)
+        except Exception:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
 
 
 def obtener_conexion():
-    """Devuelve una conexión activa a PostgreSQL (esquema 'mer') o SQLite local."""
-    url = obtener_database_url()
-    if url.startswith("postgres://") or url.startswith("postgresql://"):
-        if psycopg2 is None:
-            raise ImportError("Falta instalar 'psycopg2-binary' para conectar a PostgreSQL.")
-        if "sslmode=" not in url:
-            sep = "&" if "?" in url else "?"
-            url = f"{url}{sep}sslmode=require"
-        conn = psycopg2.connect(url)
-        cur = conn.cursor()
+    dsn = _obtener_dsn_pg()
+    if dsn:
+        pool_obj = _obtener_pool_cacheado(dsn)
+        raw_conn = pool_obj.getconn()
         try:
-            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {ESQUEMA_PG};")
+            if raw_conn.closed:
+                raw_conn = pool_obj.getconn()
+            cur = raw_conn.cursor()
             cur.execute(f"SET search_path TO {ESQUEMA_PG}, public;")
-            conn.commit()
-        finally:
             cur.close()
-        return conn
-    return sqlite3.connect(SQLITE_DB_PATH)
+            raw_conn.commit()
+        except Exception:
+            try:
+                raw_conn.rollback()
+            except Exception:
+                pass
+        return _ConexionPooledProxy(pool_obj, raw_conn)
+
+    conn = sqlite3.connect(RUTA_SQLITE_DEFAULT, timeout=30.0, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    return conn
+
+
+@contextmanager
+def conexion_mer():
+    conn = obtener_conexion()
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def ejecutar_sql(cur_o_conn, sql: str, params=None):
+    es_conn = hasattr(cur_o_conn, "cursor")
+    conn = cur_o_conn if es_conn else None
+    cur = cur_o_conn.cursor() if es_conn else cur_o_conn
+    a_pg = es_postgres(conn) if conn is not None else ("psycopg2" in type(cur).__module__)
+    query = _convertir_placeholders(sql, a_pg)
+    if params:
+        cur.execute(query, params)
+    else:
+        cur.execute(query)
+    if es_conn:
+        conn.commit()
+        cur.close()
+    return cur
 
 
 def ejecutar_consulta_df(sql: str, conn, params=None) -> pd.DataFrame:
-    """Ejecuta SELECT adaptando placeholders (? -> %s) y sintaxis de fecha según el motor."""
-    pg = es_postgres(conn)
-    sql_adaptado = sql
-    if pg:
-        _aplicar_search_path_pg(conn)
-        sql_adaptado = sql_adaptado.replace("?", "%s")
-        sql_adaptado = sql_adaptado.replace("date(fecha_hora)", "DATE(fecha_hora::timestamp)")
-        sql_adaptado = sql_adaptado.replace("strftime('%H', fecha_hora)", "TO_CHAR(fecha_hora::timestamp, 'HH24')")
-        sql_adaptado = sql_adaptado.replace("GROUP_CONCAT(pais, ', ')", "STRING_AGG(pais, ', ')")
-    params_adap = tuple(params) if isinstance(params, list) else params
-    return pd.read_sql(sql_adaptado, conn, params=params_adap)
+    a_pg = es_postgres(conn)
+    query = _convertir_placeholders(sql, a_pg)
+    try:
+        return pd.read_sql_query(query, conn, params=params)
+    except Exception:
+        if a_pg:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        cur = conn.cursor()
+        try:
+            if params:
+                cur.execute(query, params)
+            else:
+                cur.execute(query)
+            cols = [desc[0] for desc in cur.description] if cur.description else []
+            rows = cur.fetchall()
+            return pd.DataFrame(rows, columns=cols)
+        finally:
+            cur.close()
 
 
-def ejecutar_sql(cur, sql: str, params=None):
-    """Ejecuta una sentencia INSERT/UPDATE/DELETE adaptando placeholders."""
-    if not isinstance(cur, sqlite3.Cursor):
-        sql = sql.replace("?", "%s")
-    if params is not None:
-        cur.execute(sql, params)
-    else:
-        cur.execute(sql)
-
-
-def insertar_lote(cur, tabla: str, columnas: list, filas: list):
-    """Inserción masiva optimizada para PostgreSQL o SQLite."""
+def insertar_lote(conn, tabla: str, columnas: list, filas: list, page_size: int = 1000, on_conflict_do_nothing: bool = False):
     if not filas:
-        return
-    cols_str = ", ".join(columnas)
-    if not isinstance(cur, sqlite3.Cursor):
-        sql = f"INSERT INTO {tabla} ({cols_str}) VALUES %s"
-        execute_values(cur, sql, filas, page_size=1000)
-    else:
-        placeholders = ", ".join(["?"] * len(columnas))
-        sql = f"INSERT INTO {tabla} ({cols_str}) VALUES ({placeholders})"
-        cur.executemany(sql, filas)
+        return 0
+    a_pg = es_postgres(conn)
+    tabla_cal = f"{ESQUEMA_PG}.{tabla}" if (a_pg and "." not in tabla) else tabla
+    cols_sql = ", ".join(columnas)
+
+    cur = conn.cursor()
+    try:
+        if a_pg and execute_values is not None:
+            cur.execute(f"SET search_path TO {ESQUEMA_PG}, public;")
+            conflict_sql = " ON CONFLICT DO NOTHING" if on_conflict_do_nothing else ""
+            template = "(" + ", ".join(["%s"] * len(columnas)) + ")"
+            query = f"INSERT INTO {tabla_cal} ({cols_sql}) VALUES %s{conflict_sql}"
+            execute_values(cur, query, filas, template=template, page_size=page_size)
+        else:
+            verb = "INSERT OR IGNORE INTO" if (not a_pg and on_conflict_do_nothing) else "INSERT INTO"
+            placeholders = ", ".join(["?" if not a_pg else "%s"] * len(columnas))
+            query = f"{verb} {tabla_cal} ({cols_sql}) VALUES ({placeholders})"
+            for i in range(0, len(filas), page_size):
+                cur.executemany(query, filas[i : i + page_size])
+        conn.commit()
+        return len(filas)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        cur.close()
 
 
 def inicializar_esquema_completo(conn):
-    """Crea todas las tablas e índices en el esquema 'mer' (PostgreSQL) o SQLite."""
+    a_pg = es_postgres(conn)
     cur = conn.cursor()
-    if es_postgres(conn):
-        cur.execute(f"CREATE SCHEMA IF NOT EXISTS {ESQUEMA_PG};")
-        cur.execute(f"SET search_path TO {ESQUEMA_PG}, public;")
-        sentencias = [
-            """
-            CREATE TABLE IF NOT EXISTS dim_archivos_cargados (
-                fecha_operacion TEXT,
-                codigo_osom TEXT,
-                pais TEXT,
-                nombre_osom TEXT,
-                archivo_origen TEXT,
-                timestamp_version TEXT,
-                fecha_carga TEXT,
-                fecha_publicacion_eor TEXT,
-                hash_archivo TEXT,
-                PRIMARY KEY (fecha_operacion, codigo_osom)
-            );
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS fact_precios_exante (
-                id SERIAL PRIMARY KEY,
-                fecha_operacion TEXT,
-                fecha_hora TEXT,
-                codigo_nodo TEXT,
-                precio_exante_usd DOUBLE PRECISION
-            );
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS fact_contratos_tcp (
-                id SERIAL PRIMARY KEY,
-                fecha_operacion TEXT,
-                fecha_hora TEXT,
-                pais TEXT,
-                codigo_nodo TEXT,
-                codigo_agente TEXT,
-                punto_medida TEXT,
-                codigo_contrato TEXT,
-                tipo_contrato TEXT,
-                agente_contraparte TEXT,
-                tipo_transaccion TEXT,
-                mw_requerida DOUBLE PRECISION,
-                mw_declarada DOUBLE PRECISION,
-                precio_exante DOUBLE PRECISION,
-                mw_predespachados DOUBLE PRECISION
-            );
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS fact_oportunidad_top (
-                id SERIAL PRIMARY KEY,
-                fecha_operacion TEXT,
-                fecha_hora TEXT,
-                pais TEXT,
-                codigo_nodo TEXT,
-                codigo_agente TEXT,
-                punto_medida TEXT,
-                tipo_transaccion TEXT,
-                mw_requerida DOUBLE PRECISION,
-                mw_declarada DOUBLE PRECISION,
-                precio_exante DOUBLE PRECISION,
-                mw_predespachados DOUBLE PRECISION
-            );
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS dim_catalogo_nodos (
-                codigo_nodo TEXT PRIMARY KEY,
-                pais TEXT,
-                nombre_nodo TEXT DEFAULT '',
-                subestacion TEXT DEFAULT '',
-                nivel_kv TEXT DEFAULT ''
-            );
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS dim_catalogo_agentes (
-                codigo_agente TEXT PRIMARY KEY,
-                pais TEXT,
-                nombre_agente TEXT DEFAULT '',
-                tipo_agente TEXT DEFAULT ''
-            );
-            """,
-            "CREATE INDEX IF NOT EXISTS idx_pex_fecha ON fact_precios_exante(fecha_operacion);",
-            "CREATE INDEX IF NOT EXISTS idx_tcp_fecha_pais ON fact_contratos_tcp(fecha_operacion, pais);",
-            "CREATE INDEX IF NOT EXISTS idx_top_fecha_pais ON fact_oportunidad_top(fecha_operacion, pais);",
-        ]
-        for s in sentencias:
-            cur.execute(s)
-    else:
-        cur.executescript("""
-            CREATE TABLE IF NOT EXISTS dim_archivos_cargados (
-                fecha_operacion TEXT,
-                codigo_osom TEXT,
-                pais TEXT,
-                nombre_osom TEXT,
-                archivo_origen TEXT,
-                timestamp_version TEXT,
-                fecha_carga TEXT,
-                fecha_publicacion_eor TEXT,
-                hash_archivo TEXT,
-                PRIMARY KEY (fecha_operacion, codigo_osom)
-            );
-            CREATE TABLE IF NOT EXISTS fact_precios_exante (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                fecha_operacion TEXT,
-                fecha_hora TEXT,
-                codigo_nodo TEXT,
-                precio_exante_usd REAL
-            );
-            CREATE TABLE IF NOT EXISTS fact_contratos_tcp (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                fecha_operacion TEXT,
-                fecha_hora TEXT,
-                pais TEXT,
-                codigo_nodo TEXT,
-                codigo_agente TEXT,
-                punto_medida TEXT,
-                codigo_contrato TEXT,
-                tipo_contrato TEXT,
-                agente_contraparte TEXT,
-                tipo_transaccion TEXT,
-                mw_requerida REAL,
-                mw_declarada REAL,
-                precio_exante REAL,
-                mw_predespachados REAL
-            );
-            CREATE TABLE IF NOT EXISTS fact_oportunidad_top (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                fecha_operacion TEXT,
-                fecha_hora TEXT,
-                pais TEXT,
-                codigo_nodo TEXT,
-                codigo_agente TEXT,
-                punto_medida TEXT,
-                tipo_transaccion TEXT,
-                mw_requerida REAL,
-                mw_declarada REAL,
-                precio_exante REAL,
-                mw_predespachados REAL
-            );
-            CREATE TABLE IF NOT EXISTS dim_catalogo_nodos (
-                codigo_nodo TEXT PRIMARY KEY,
-                pais TEXT,
-                nombre_nodo TEXT DEFAULT '',
-                subestacion TEXT DEFAULT '',
-                nivel_kv TEXT DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS dim_catalogo_agentes (
-                codigo_agente TEXT PRIMARY KEY,
-                pais TEXT,
-                nombre_agente TEXT DEFAULT '',
-                tipo_agente TEXT DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_pex_fecha ON fact_precios_exante(fecha_operacion);
-            CREATE INDEX IF NOT EXISTS idx_tcp_fecha_pais ON fact_contratos_tcp(fecha_operacion, pais);
-            CREATE INDEX IF NOT EXISTS idx_top_fecha_pais ON fact_oportunidad_top(fecha_operacion, pais);
-        """)
-    conn.commit()
-    cur.close()
+    try:
+        if a_pg:
+            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {ESQUEMA_PG};")
+            cur.execute(f"SET search_path TO {ESQUEMA_PG}, public;")
+            cur.execute(f"""
+                CREATE TABLE IF NOT EXISTS {ESQUEMA_PG}.dim_archivos_cargados (
+                    fecha_operacion TEXT,
+                    codigo_osom TEXT,
+                    pais TEXT,
+                    nombre_osom TEXT,
+                    archivo_origen TEXT,
+                    timestamp_version TEXT,
+                    fecha_carga TEXT,
+                    fecha_publicacion_eor TEXT,
+                    hash_archivo TEXT PRIMARY KEY
+                );
+            """)
+            cur.execute(f"""
+                CREATE TABLE IF NOT EXISTS {ESQUEMA_PG}.dim_catalogo_agentes (
+                    codigo_agente TEXT PRIMARY KEY,
+                    nombre_agente TEXT,
+                    pais TEXT
+                );
+            """)
+            cur.execute(f"""
+                CREATE TABLE IF NOT EXISTS {ESQUEMA_PG}.dim_precios_ofertas_horarios (
+                    id SERIAL PRIMARY KEY,
+                    fecha_operacion TEXT,
+                    fecha_hora TEXT,
+                    codigo_nodo TEXT,
+                    codigo_agente TEXT,
+                    punto_medida TEXT,
+                    tipo_transaccion TEXT,
+                    precio_ofertado DOUBLE PRECISION
+                );
+            """)
+            cur.execute(f"""
+                CREATE TABLE IF NOT EXISTS {ESQUEMA_PG}.fact_precios_exante (
+                    id SERIAL PRIMARY KEY,
+                    fecha_operacion TEXT NOT NULL,
+                    fecha_hora TEXT NOT NULL,
+                    codigo_nodo TEXT NOT NULL,
+                    precio_exante_usd DOUBLE PRECISION
+                );
+            """)
+            cur.execute(f"""
+                CREATE TABLE IF NOT EXISTS {ESQUEMA_PG}.fact_oportunidad_top (
+                    id SERIAL PRIMARY KEY,
+                    fecha_operacion TEXT NOT NULL,
+                    fecha_hora TEXT NOT NULL,
+                    pais TEXT,
+                    codigo_nodo TEXT,
+                    codigo_agente TEXT,
+                    punto_medida TEXT,
+                    tipo_transaccion TEXT,
+                    mw_requerida DOUBLE PRECISION,
+                    mw_declarada DOUBLE PRECISION,
+                    precio_exante DOUBLE PRECISION,
+                    mw_predespachados DOUBLE PRECISION
+                );
+            """)
+            cur.execute(f"""
+                CREATE TABLE IF NOT EXISTS {ESQUEMA_PG}.fact_contratos_tcp (
+                    id SERIAL PRIMARY KEY,
+                    fecha_operacion TEXT NOT NULL,
+                    fecha_hora TEXT NOT NULL,
+                    pais TEXT,
+                    codigo_nodo TEXT,
+                    codigo_agente TEXT,
+                    punto_medida TEXT,
+                    codigo_contrato TEXT,
+                    tipo_contrato TEXT,
+                    agente_contraparte TEXT,
+                    tipo_transaccion TEXT,
+                    mw_requerida DOUBLE PRECISION,
+                    mw_declarada DOUBLE PRECISION,
+                    precio_exante DOUBLE PRECISION,
+                    mw_predespachados DOUBLE PRECISION,
+                    tipo_oferta TEXT DEFAULT '',
+                    punto_medida_contraparte TEXT DEFAULT ''
+                );
+            """)
+        else:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS dim_archivos_cargados (
+                    fecha_operacion TEXT,
+                    codigo_osom TEXT,
+                    pais TEXT,
+                    nombre_osom TEXT,
+                    archivo_origen TEXT,
+                    timestamp_version TEXT,
+                    fecha_carga TEXT,
+                    fecha_publicacion_eor TEXT,
+                    hash_archivo TEXT PRIMARY KEY
+                );
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS dim_catalogo_agentes (
+                    codigo_agente TEXT PRIMARY KEY,
+                    nombre_agente TEXT,
+                    pais TEXT
+                );
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS dim_precios_ofertas_horarios (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fecha_operacion TEXT,
+                    fecha_hora TEXT,
+                    codigo_nodo TEXT,
+                    codigo_agente TEXT,
+                    punto_medida TEXT,
+                    tipo_transaccion TEXT,
+                    precio_ofertado REAL
+                );
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS fact_precios_exante (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fecha_operacion TEXT NOT NULL,
+                    fecha_hora TEXT NOT NULL,
+                    codigo_nodo TEXT NOT NULL,
+                    precio_exante_usd REAL
+                );
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS fact_oportunidad_top (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fecha_operacion TEXT NOT NULL,
+                    fecha_hora TEXT NOT NULL,
+                    pais TEXT,
+                    codigo_nodo TEXT,
+                    codigo_agente TEXT,
+                    punto_medida TEXT,
+                    tipo_transaccion TEXT,
+                    mw_requerida REAL,
+                    mw_declarada REAL,
+                    precio_exante REAL,
+                    mw_predespachados REAL
+                );
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS fact_contratos_tcp (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fecha_operacion TEXT NOT NULL,
+                    fecha_hora TEXT NOT NULL,
+                    pais TEXT,
+                    codigo_nodo TEXT,
+                    codigo_agente TEXT,
+                    punto_medida TEXT,
+                    codigo_contrato TEXT,
+                    tipo_contrato TEXT,
+                    agente_contraparte TEXT,
+                    tipo_transaccion TEXT,
+                    mw_requerida REAL,
+                    mw_declarada REAL,
+                    precio_exante REAL,
+                    mw_predespachados REAL,
+                    tipo_oferta TEXT DEFAULT '',
+                    punto_medida_contraparte TEXT DEFAULT ''
+                );
+            """)
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        cur.close()
