@@ -7,13 +7,15 @@ from zoneinfo import ZoneInfo
 import openpyxl
 import pandas as pd
 
-from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres, ESQUEMA_PG
+from db_mer import ejecutar_consulta_df, ejecutar_sql, insertar_lote, es_postgres, ESQUEMA_PG
 from catalogo_oficial_mer import DIRECTORIO_AGENTES_MER
 
 ZONA_HN = ZoneInfo("America/Tegucigalpa")
 NS_EOR = "http://www.enteoperador.org/schema/DeclaracionDeContratos"
 MAX_BYTES_XML = 10 * 1024 * 1024  # 10 MB
 MAX_NODOS_XML = 25000
+
+_TABLAS_DECL_INICIALIZADAS = set()
 
 COLUMNAS_PLANTILLA_EOR = [
     "Agente_i",
@@ -190,11 +192,17 @@ def evaluar_semaforo_declaracion(fecha_operacion_iso, ahora_hn=None):
     }
 
 
-def inicializar_tablas_declaraciones(conn):
+def inicializar_tablas_declaraciones(conn, forzar=False):
+    es_pg = es_postgres(conn)
+    clave_chk = ("pg", ESQUEMA_PG) if es_pg else ("sqlite", "local")
+    if not forzar and clave_chk in _TABLAS_DECL_INICIALIZADAS:
+        _preparar_sesion_conn(conn)
+        return
+
     _preparar_sesion_conn(conn)
     cur = conn.cursor()
     try:
-        if es_postgres(conn):
+        if es_pg:
             ejecutar_sql(
                 cur,
                 f"""
@@ -363,6 +371,7 @@ def inicializar_tablas_declaraciones(conn):
                 """,
             )
         conn.commit()
+        _TABLAS_DECL_INICIALIZADAS.add(clave_chk)
     except Exception:
         try:
             conn.rollback()
@@ -434,10 +443,6 @@ def _obtener_mapa_contratos_firmes(conn=None):
 
 
 def _obtener_cf_vigentes_otros_agentes(conn, fecha_operacion_iso):
-    """
-    Devuelve {CODIGO_CONTRATO_FIRME_UPPER: AGENTE_QUE_LO_DECLARO_VIGENTE}
-    para la fecha operativa indicada.
-    """
     vigentes_por_cf = {}
     if conn is None or not fecha_operacion_iso:
         return vigentes_por_cf
@@ -683,7 +688,6 @@ def validar_declaracion_contratos(
     ag_aut = _limpiar_texto(codigo_agente_autorizado).upper()
     cf_vigentes = _obtener_cf_vigentes_otros_agentes(conn, fecha_esp)
 
-    # Agente nacional principal del archivo cuando se sube sin agente fijado (ej. admin)
     agente_archivo_nac = ""
     if not ag_aut:
         for r_tmp in registros:
@@ -859,7 +863,6 @@ def validar_declaracion_contratos(
                     "mensaje": f"El Codigo Contrato Firme '{cod_cf}' no está registrado en dim_contratos_firmes.",
                 })
 
-            # Solo bloquea si OTRO agente distinto ya lo tiene declarado como VIGENTE en la fecha
             ag_vigente_cf = cf_vigentes.get(cod_cf)
             if ag_vigente_cf and declarante_fila and ag_vigente_cf != declarante_fila:
                 hallazgos.append({
@@ -1020,10 +1023,11 @@ def guardar_declaracion_agente(
     fecha_clean = _normalizar_fecha_str(fecha_operacion)
     ag_clean = _limpiar_texto(codigo_agente).upper()
     ahora_hn_str = datetime.now(ZONA_HN).strftime("%Y-%m-%d %H:%M:%S")
+    es_pg = es_postgres(conn)
 
     cur = conn.cursor()
     try:
-        if es_postgres(conn):
+        if es_pg:
             cur.execute(f"SET search_path TO {ESQUEMA_PG}, public;")
             ejecutar_sql(
                 cur,
@@ -1098,73 +1102,7 @@ def guardar_declaracion_agente(
             cur.execute("SELECT last_insert_rowid()")
             id_envio = cur.fetchone()[0]
 
-        for reg in registros_limpios:
-            ejecutar_sql(
-                cur,
-                """
-                INSERT INTO fact_declaraciones_contratos_detalle (
-                    id_envio, fecha_operacion, codigo_agente, orden_fila,
-                    agente_i, punto_med_i, agente_r, punto_med_r,
-                    periodo_inicio, periodo_fin, tipo_contrato, codigo_contrato_firme,
-                    titular_dt, responsable_transmision,
-                    energia_declarada_mw, energia_requerida_mw,
-                    oferta_pmax_existe,
-                    pmax_mw1, pmax_p1, pmax_mw2, pmax_p2, pmax_mw3, pmax_p3,
-                    pmax_mw4, pmax_p4, pmax_mw5, pmax_p5,
-                    oferta_flex_existe, tipo_oferta_flexibilidad,
-                    flex_mw1, flex_p1, flex_mw2, flex_p2
-                ) VALUES (
-                    ?, ?, ?, ?,
-                    ?, ?, ?, ?,
-                    ?, ?, ?, ?,
-                    ?, ?,
-                    ?, ?,
-                    ?,
-                    ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?,
-                    ?, ?,
-                    ?, ?, ?, ?
-                )
-                """,
-                (
-                    id_envio,
-                    fecha_clean,
-                    ag_clean,
-                    reg["orden_fila"],
-                    reg["agente_i"],
-                    reg["punto_med_i"],
-                    reg["agente_r"],
-                    reg["punto_med_r"],
-                    reg["periodo_inicio"],
-                    reg["periodo_fin"],
-                    reg["tipo_contrato"],
-                    reg["codigo_contrato_firme"],
-                    reg["titular_dt"],
-                    reg["responsable_transmision"],
-                    reg["energia_declarada_mw"],
-                    reg["energia_requerida_mw"],
-                    reg["oferta_pmax_existe"],
-                    reg["pmax_mw1"],
-                    reg["pmax_p1"],
-                    reg["pmax_mw2"],
-                    reg["pmax_p2"],
-                    reg["pmax_mw3"],
-                    reg["pmax_p3"],
-                    reg["pmax_mw4"],
-                    reg["pmax_p4"],
-                    reg["pmax_mw5"],
-                    reg["pmax_p5"],
-                    reg["oferta_flex_existe"],
-                    reg["tipo_oferta_flexibilidad"],
-                    reg["flex_mw1"],
-                    reg["flex_p1"],
-                    reg["flex_mw2"],
-                    reg["flex_p2"],
-                ),
-            )
-
         conn.commit()
-        return id_envio
     except Exception:
         try:
             conn.rollback()
@@ -1173,6 +1111,61 @@ def guardar_declaracion_agente(
         raise
     finally:
         cur.close()
+
+    if registros_limpios:
+        cols_det = [
+            "id_envio", "fecha_operacion", "codigo_agente", "orden_fila",
+            "agente_i", "punto_med_i", "agente_r", "punto_med_r",
+            "periodo_inicio", "periodo_fin", "tipo_contrato", "codigo_contrato_firme",
+            "titular_dt", "responsable_transmision",
+            "energia_declarada_mw", "energia_requerida_mw",
+            "oferta_pmax_existe",
+            "pmax_mw1", "pmax_p1", "pmax_mw2", "pmax_p2", "pmax_mw3", "pmax_p3",
+            "pmax_mw4", "pmax_p4", "pmax_mw5", "pmax_p5",
+            "oferta_flex_existe", "tipo_oferta_flexibilidad",
+            "flex_mw1", "flex_p1", "flex_mw2", "flex_p2",
+        ]
+        filas_det = [
+            (
+                id_envio,
+                fecha_clean,
+                ag_clean,
+                reg["orden_fila"],
+                reg["agente_i"],
+                reg["punto_med_i"],
+                reg["agente_r"],
+                reg["punto_med_r"],
+                reg["periodo_inicio"],
+                reg["periodo_fin"],
+                reg["tipo_contrato"],
+                reg["codigo_contrato_firme"],
+                reg["titular_dt"],
+                reg["responsable_transmision"],
+                reg["energia_declarada_mw"],
+                reg["energia_requerida_mw"],
+                reg["oferta_pmax_existe"],
+                reg["pmax_mw1"],
+                reg["pmax_p1"],
+                reg["pmax_mw2"],
+                reg["pmax_p2"],
+                reg["pmax_mw3"],
+                reg["pmax_p3"],
+                reg["pmax_mw4"],
+                reg["pmax_p4"],
+                reg["pmax_mw5"],
+                reg["pmax_p5"],
+                reg["oferta_flex_existe"],
+                reg["tipo_oferta_flexibilidad"],
+                reg["flex_mw1"],
+                reg["flex_p1"],
+                reg["flex_mw2"],
+                reg["flex_p2"],
+            )
+            for reg in registros_limpios
+        ]
+        insertar_lote(conn, "fact_declaraciones_contratos_detalle", cols_det, filas_det, page_size=500)
+
+    return id_envio
 
 
 def obtener_envios_fecha(conn, fecha_operacion, codigo_agente=None):
