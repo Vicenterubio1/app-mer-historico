@@ -203,6 +203,19 @@ def normalizar_hora(val):
     return None
 
 
+def _buscar_col_exante(columnas):
+    """Busca específicamente la columna de Precio Exante (evitando 'Precio Ofertado')."""
+    for c in columnas:
+        cl = re.sub(r"\s+", " ", str(c).strip().lower())
+        if "exante" in cl or "ex-ante" in cl or "ex ante" in cl:
+            return c
+    for c in columnas:
+        cl = re.sub(r"\s+", " ", str(c).strip().lower())
+        if "precio" in cl and "ofert" not in cl:
+            return c
+    return None
+
+
 def parsear_hoja_pexante(xl, fecha_op):
     hoja = next((h for h in xl.sheet_names if "PEXANTE" in h.upper()), None)
     if not hoja:
@@ -243,7 +256,7 @@ def parsear_hoja_pexante(xl, fecha_op):
                     })
     else:
         col_per = next((c for c in df.columns if "periodo" in c.lower() or "hora" in c.lower()), None)
-        col_pre = next((c for c in df.columns if "precio" in c.lower() or "exante" in c.lower()), None)
+        col_pre = _buscar_col_exante(df.columns)
         if col_per and col_pre:
             for _, row in df.iterrows():
                 nodo = limpiar_codigo(row[col_nodo])
@@ -298,7 +311,7 @@ def parsear_hoja_tcp(xl, fecha_op, pais):
 
     c_req = buscar_col(["requerida"])
     c_dec = buscar_col(["declarada"])
-    c_pre = buscar_col(["precio"])
+    c_pre = _buscar_col_exante(df.columns)
     c_pred = buscar_col(["predespachad"])
 
     if not (c_per and c_ag and c_tipo_tr and c_pred):
@@ -373,7 +386,7 @@ def parsear_hoja_top(xl, fecha_op, pais):
     c_tipo_tr = buscar_col(["tipo transa", "transacción", "transaccion"])
     c_req = buscar_col(["requerida"])
     c_dec = buscar_col(["declarada"])
-    c_pre = buscar_col(["precio"])
+    c_pre = _buscar_col_exante(df.columns)
     c_pred = buscar_col(["predespachad"])
 
     if not (c_per and c_ag and c_tipo_tr and c_pred):
