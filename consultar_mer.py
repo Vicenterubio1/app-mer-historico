@@ -10,7 +10,7 @@ from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Image, Para
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.enums import TA_CENTER
 
-from db_mer import obtener_conexion, ejecutar_consulta_df
+from db_mer import obtener_conexion, ejecutar_consulta_df, es_postgres, ESQUEMA_PG
 
 PREFIJO_PAIS = {
     "1": "GT",
@@ -33,10 +33,30 @@ CONDICION_FLEX_CNFFF_SQL = """
 """
 
 
+def _tbl(conn, nombre: str) -> str:
+    if es_postgres(conn) and "." not in nombre:
+        return f"{ESQUEMA_PG}.{nombre}"
+    return nombre
+
+
+def _expr_fecha_fh(conn, col: str = "fecha_hora") -> str:
+    return f"SUBSTR(TRIM(CAST({col} AS TEXT)), 1, 10)"
+
+
+def _expr_hora2_fh(conn, col: str = "fecha_hora") -> str:
+    return f"LPAD(SUBSTR(TRIM(CAST({col} AS TEXT)), 12, 2), 2, '0')"
+
+
+def _expr_hora_hh00_fh(conn, col: str = "fecha_hora") -> str:
+    return f"LPAD(SUBSTR(TRIM(CAST({col} AS TEXT)), 12, 2), 2, '0') || ':00'"
+
+
 def limpiar_codigo(val):
-    if pd.isna(val):
+    if val is None or pd.isna(val):
         return ""
     s = str(val).strip()
+    if s.lower() in ("nan", "none", "null", "<na>"):
+        return ""
     if s.endswith(".0"):
         s = s[:-2]
     return s
@@ -52,12 +72,17 @@ def formatear_fecha_corta_es(fecha_iso):
 
 def obtener_diccionario_agentes(conn):
     try:
-        df = ejecutar_consulta_df("SELECT codigo_agente, nombre_agente FROM dim_catalogo_agentes", conn)
+        tbl_ag = _tbl(conn, "dim_catalogo_agentes")
+        df = ejecutar_consulta_df(f"SELECT codigo_agente, nombre_agente FROM {tbl_ag}", conn)
         return {
             limpiar_codigo(r["codigo_agente"]): str(r["nombre_agente"] or "").strip()
             for _, r in df.iterrows()
         }
     except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         return {}
 
 
@@ -67,20 +92,26 @@ def _completar_precio_exante_desde_pex(conn, df, f_ini, f_fin):
         return df
 
     try:
+        tbl_pex = _tbl(conn, "fact_precios_exante")
+        expr_h = _expr_hora_hh00_fh(conn, "fecha_hora")
         df_pex = ejecutar_consulta_df(
-            """
-            SELECT fecha_operacion AS fecha,
-                   strftime('%H', fecha_hora) || ':00' AS hora,
+            f"""
+            SELECT SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) AS fecha,
+                   {expr_h} AS hora,
                    TRIM(CAST(codigo_nodo AS TEXT)) AS nodo,
                    AVG(precio_exante_usd) AS precio_pex
-            FROM fact_precios_exante
-            WHERE fecha_operacion BETWEEN ? AND ?
-            GROUP BY fecha_operacion, strftime('%H', fecha_hora), TRIM(CAST(codigo_nodo AS TEXT))
+            FROM {tbl_pex}
+            WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) BETWEEN ? AND ?
+            GROUP BY SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10), {expr_h}, TRIM(CAST(codigo_nodo AS TEXT))
             """,
             conn,
             params=[f_ini, f_fin],
         )
     except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         return df
 
     if df_pex.empty:
@@ -124,6 +155,11 @@ def _completar_precio_exante_desde_pex(conn, df, f_ini, f_fin):
 
 
 def construir_df_balance_horario(conn, f_ini, f_fin, pais_cod=None):
+    tbl_tcp = _tbl(conn, "fact_contratos_tcp")
+    tbl_top = _tbl(conn, "fact_oportunidad_top")
+    expr_f = _expr_fecha_fh(conn, "fecha_hora")
+    expr_h2 = _expr_hora2_fh(conn, "fecha_hora")
+
     params = [f_ini, f_fin]
     cond_pais = ""
     if pais_cod:
@@ -131,34 +167,34 @@ def construir_df_balance_horario(conn, f_ini, f_fin, pais_cod=None):
         params.append(pais_cod)
 
     df_tcp = ejecutar_consulta_df(f"""
-        SELECT date(fecha_hora) AS fecha,
-               strftime('%H', fecha_hora) AS hora,
+        SELECT {expr_f} AS fecha,
+               {expr_h2} AS hora,
                LOWER(TRIM(tipo_transaccion)) AS tipo,
                SUM(mw_predespachados) AS mwh
-        FROM fact_contratos_tcp
-        WHERE date(fecha_hora) BETWEEN ? AND ? {cond_pais}
+        FROM {tbl_tcp}
+        WHERE {expr_f} BETWEEN ? AND ? {cond_pais}
           AND NOT (LOWER(TRIM(tipo_transaccion)) = 'i' AND ({CONDICION_FLEX_CNFFF_SQL}))
-        GROUP BY date(fecha_hora), strftime('%H', fecha_hora), LOWER(TRIM(tipo_transaccion))
+        GROUP BY {expr_f}, {expr_h2}, LOWER(TRIM(tipo_transaccion))
     """, conn, params=params)
 
     df_top = ejecutar_consulta_df(f"""
-        SELECT date(fecha_hora) AS fecha,
-               strftime('%H', fecha_hora) AS hora,
+        SELECT {expr_f} AS fecha,
+               {expr_h2} AS hora,
                LOWER(TRIM(tipo_transaccion)) AS tipo,
                SUM(mw_predespachados) AS mwh
-        FROM fact_oportunidad_top
-        WHERE date(fecha_hora) BETWEEN ? AND ? {cond_pais}
-        GROUP BY date(fecha_hora), strftime('%H', fecha_hora), LOWER(TRIM(tipo_transaccion))
+        FROM {tbl_top}
+        WHERE {expr_f} BETWEEN ? AND ? {cond_pais}
+        GROUP BY {expr_f}, {expr_h2}, LOWER(TRIM(tipo_transaccion))
     """, conn, params=params)
 
     df_flex_ventas = ejecutar_consulta_df(f"""
-        SELECT date(fecha_hora) AS fecha,
-               strftime('%H', fecha_hora) AS hora,
+        SELECT {expr_f} AS fecha,
+               {expr_h2} AS hora,
                SUM(ABS(mw_predespachados)) AS mwh
-        FROM fact_contratos_tcp
-        WHERE date(fecha_hora) BETWEEN ? AND ? {cond_pais}
+        FROM {tbl_tcp}
+        WHERE {expr_f} BETWEEN ? AND ? {cond_pais}
           AND {CONDICION_FLEX_CNFFF_SQL}
-        GROUP BY date(fecha_hora), strftime('%H', fecha_hora)
+        GROUP BY {expr_f}, {expr_h2}
     """, conn, params=params)
 
     fechas = pd.date_range(f_ini, f_fin, freq="D").strftime("%Y-%m-%d").tolist()
@@ -191,6 +227,10 @@ def construir_df_balance_horario(conn, f_ini, f_fin, pais_cod=None):
 
 
 def construir_df_tcp_agente_contraparte(conn, f_ini, f_fin, pais_cod=None):
+    tbl_tcp = _tbl(conn, "fact_contratos_tcp")
+    expr_f = _expr_fecha_fh(conn, "fecha_hora")
+    expr_h = _expr_hora_hh00_fh(conn, "fecha_hora")
+
     params = [f_ini, f_fin]
     cond_pais = ""
     if pais_cod:
@@ -198,8 +238,8 @@ def construir_df_tcp_agente_contraparte(conn, f_ini, f_fin, pais_cod=None):
         params.append(pais_cod)
 
     df = ejecutar_consulta_df(f"""
-        SELECT date(fecha_hora) AS fecha,
-               strftime('%H', fecha_hora) || ':00' AS hora,
+        SELECT {expr_f} AS fecha,
+               {expr_h} AS hora,
                pais AS pais,
                TRIM(codigo_agente) AS agente_nacional,
                TRIM(agente_contraparte) AS agente_contraparte,
@@ -218,9 +258,9 @@ def construir_df_tcp_agente_contraparte(conn, f_ini, f_fin, pais_cod=None):
                    ELSE AVG(precio_exante)
                END AS precio_exante_usd,
                SUM(mw_predespachados) AS mwh_predespachados
-        FROM fact_contratos_tcp
-        WHERE date(fecha_hora) BETWEEN ? AND ? {cond_pais}
-        GROUP BY date(fecha_hora), strftime('%H', fecha_hora), pais,
+        FROM {tbl_tcp}
+        WHERE {expr_f} BETWEEN ? AND ? {cond_pais}
+        GROUP BY {expr_f}, {expr_h}, pais,
                  TRIM(codigo_agente), TRIM(agente_contraparte),
                  UPPER(TRIM(tipo_contrato)), COALESCE(TRIM(tipo_oferta), ''),
                  CASE LOWER(TRIM(tipo_transaccion))
@@ -265,6 +305,11 @@ def construir_df_tcp_agente_contraparte(conn, f_ini, f_fin, pais_cod=None):
 
 
 def construir_df_top_agente_hora(conn, f_ini, f_fin, pais_cod=None):
+    tbl_top = _tbl(conn, "fact_oportunidad_top")
+    tbl_tcp = _tbl(conn, "fact_contratos_tcp")
+    expr_f = _expr_fecha_fh(conn, "fecha_hora")
+    expr_h = _expr_hora_hh00_fh(conn, "fecha_hora")
+
     params = [f_ini, f_fin]
     cond_pais = ""
     if pais_cod:
@@ -272,8 +317,8 @@ def construir_df_top_agente_hora(conn, f_ini, f_fin, pais_cod=None):
         params.append(pais_cod)
 
     df_top = ejecutar_consulta_df(f"""
-        SELECT date(fecha_hora) AS fecha,
-               strftime('%H', fecha_hora) || ':00' AS hora,
+        SELECT {expr_f} AS fecha,
+               {expr_h} AS hora,
                pais AS pais,
                TRIM(codigo_agente) AS agente_nacional,
                CASE LOWER(TRIM(tipo_transaccion))
@@ -289,9 +334,9 @@ def construir_df_top_agente_hora(conn, f_ini, f_fin, pais_cod=None):
                    ELSE AVG(precio_exante)
                END AS precio_exante_usd,
                SUM(mw_predespachados) AS mwh_predespachados
-        FROM fact_oportunidad_top
-        WHERE date(fecha_hora) BETWEEN ? AND ? {cond_pais}
-        GROUP BY date(fecha_hora), strftime('%H', fecha_hora), pais,
+        FROM {tbl_top}
+        WHERE {expr_f} BETWEEN ? AND ? {cond_pais}
+        GROUP BY {expr_f}, {expr_h}, pais,
                  TRIM(codigo_agente),
                  CASE LOWER(TRIM(tipo_transaccion))
                      WHEN 'r' THEN 'Compra (Retiro)'
@@ -301,8 +346,8 @@ def construir_df_top_agente_hora(conn, f_ini, f_fin, pais_cod=None):
     """, conn, params=params)
 
     df_flex = ejecutar_consulta_df(f"""
-        SELECT date(fecha_hora) AS fecha,
-               strftime('%H', fecha_hora) || ':00' AS hora,
+        SELECT {expr_f} AS fecha,
+               {expr_h} AS hora,
                pais AS pais,
                TRIM(codigo_agente) AS agente_nacional,
                'Venta (Inyección) [Flex. CNFFF]' AS operacion,
@@ -314,16 +359,21 @@ def construir_df_top_agente_hora(conn, f_ini, f_fin, pais_cod=None):
                    ELSE AVG(precio_exante)
                END AS precio_exante_usd,
                SUM(ABS(mw_predespachados)) AS mwh_predespachados
-        FROM fact_contratos_tcp
-        WHERE date(fecha_hora) BETWEEN ? AND ? {cond_pais}
+        FROM {tbl_tcp}
+        WHERE {expr_f} BETWEEN ? AND ? {cond_pais}
           AND {CONDICION_FLEX_CNFFF_SQL}
-        GROUP BY date(fecha_hora), strftime('%H', fecha_hora), pais, TRIM(codigo_agente)
+        GROUP BY {expr_f}, {expr_h}, pais, TRIM(codigo_agente)
     """, conn, params=params)
 
-    df = pd.concat([df_top, df_flex], ignore_index=True)
-    if df.empty:
-        return df
+    partes = [d for d in (df_top, df_flex) if d is not None and not d.empty]
+    if not partes:
+        return pd.DataFrame(columns=[
+            "Fecha", "Hora", "Pais", "Agente_Nacional", "Nombre_Agente",
+            "Operacion", "MWh_Requeridos", "MWh_Declarados",
+            "Precio_ExAnte_USD", "MWh_Predespachados"
+        ])
 
+    df = pd.concat(partes, ignore_index=True)
     df = df.sort_values(by=["fecha", "hora", "agente_nacional", "operacion"]).reset_index(drop=True)
 
     df = df.rename(columns={
@@ -359,13 +409,14 @@ def construir_df_mensual_cnd(conn, anio: int, mes: int, agente_nacional: str, ag
 
     ag_nac_clean = agente_nacional.strip()
     pais_ag = PREFIJO_PAIS.get(ag_nac_clean[0], "") if ag_nac_clean else ""
+    tbl_tcp = _tbl(conn, "fact_contratos_tcp")
 
     sql = f"""
-        SELECT fecha_operacion AS fecha,
+        SELECT SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) AS fecha,
                UPPER(TRIM(tipo_contrato)) AS tipo_contrato,
                SUM(mw_predespachados) AS mwh
-        FROM fact_contratos_tcp
-        WHERE fecha_operacion BETWEEN ? AND ?
+        FROM {tbl_tcp}
+        WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) BETWEEN ? AND ?
           AND TRIM(codigo_agente) = ?
           AND TRIM(agente_contraparte) = ?
           AND LOWER(TRIM(tipo_transaccion)) = ?
@@ -375,7 +426,7 @@ def construir_df_mensual_cnd(conn, anio: int, mes: int, agente_nacional: str, ag
     if pais_ag:
         sql += " AND pais = ?"
         params.append(pais_ag)
-    sql += " GROUP BY fecha_operacion, UPPER(TRIM(tipo_contrato))"
+    sql += " GROUP BY SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10), UPPER(TRIM(tipo_contrato))"
 
     df = ejecutar_consulta_df(sql, conn, params=params)
 
@@ -569,11 +620,17 @@ def exportar_reporte_mer(fecha_inicio, fecha_fin, pais_filtro=None):
     df_tcp_ag = construir_df_tcp_agente_contraparte(conn, fecha_inicio, fecha_fin, pais_filtro)
     df_top_ag = construir_df_top_agente_hora(conn, fecha_inicio, fecha_fin, pais_filtro)
 
-    df_pex = ejecutar_consulta_df("""
-        SELECT fecha_operacion AS fecha, strftime('%H', fecha_hora) || ':00' AS hora,
-               codigo_nodo AS nodo, precio_exante_usd AS precio_exante_usd
-        FROM fact_precios_exante
-        WHERE fecha_operacion BETWEEN ? AND ?
+    tbl_pex = _tbl(conn, "fact_precios_exante")
+    expr_f = _expr_fecha_fh(conn, "fecha_hora")
+    expr_h = _expr_hora_hh00_fh(conn, "fecha_hora")
+
+    df_pex = ejecutar_consulta_df(f"""
+        SELECT SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) AS fecha,
+               {expr_h} AS hora,
+               codigo_nodo AS nodo,
+               precio_exante_usd AS precio_exante_usd
+        FROM {tbl_pex}
+        WHERE SUBSTR(TRIM(CAST(fecha_operacion AS TEXT)), 1, 10) BETWEEN ? AND ?
         ORDER BY fecha, hora, nodo
     """, conn, params=[fecha_inicio, fecha_fin])
 
