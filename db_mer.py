@@ -18,8 +18,17 @@ try:
 except Exception:
     st = None
 
-ESQUEMA_PG = os.getenv("MER_PG_SCHEMA", "mer")
+
+def _sanear_esquema(esquema: str) -> str:
+    s = (esquema or "mer").strip().strip('"').strip("'")
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", s):
+        return "mer"
+    return s
+
+
+ESQUEMA_PG = _sanear_esquema(os.getenv("MER_PG_SCHEMA", "mer"))
 RUTA_SQLITE_DEFAULT = os.getenv("MER_SQLITE_PATH", "mer_historico.db")
+_ESQUEMAS_INICIALIZADOS = set()
 
 
 def _obtener_dsn_pg():
@@ -123,7 +132,7 @@ def obtener_conexion():
             if raw_conn.closed:
                 raw_conn = pool_obj.getconn()
             cur = raw_conn.cursor()
-            cur.execute(f"SET search_path TO {ESQUEMA_PG}, public;")
+            cur.execute(f'SET search_path TO "{ESQUEMA_PG}", public;')
             cur.close()
             raw_conn.commit()
         except Exception:
@@ -192,13 +201,13 @@ def insertar_lote(conn, tabla: str, columnas: list, filas: list, page_size: int 
     if not filas:
         return 0
     a_pg = es_postgres(conn)
-    tabla_cal = f"{ESQUEMA_PG}.{tabla}" if (a_pg and "." not in tabla) else tabla
+    tabla_cal = f'"{ESQUEMA_PG}".{tabla}' if (a_pg and "." not in tabla) else tabla
     cols_sql = ", ".join(columnas)
 
     cur = conn.cursor()
     try:
         if a_pg and execute_values is not None:
-            cur.execute(f"SET search_path TO {ESQUEMA_PG}, public;")
+            cur.execute(f'SET search_path TO "{ESQUEMA_PG}", public;')
             conflict_sql = " ON CONFLICT DO NOTHING" if on_conflict_do_nothing else ""
             template = "(" + ", ".join(["%s"] * len(columnas)) + ")"
             query = f"INSERT INTO {tabla_cal} ({cols_sql}) VALUES %s{conflict_sql}"
@@ -221,15 +230,19 @@ def insertar_lote(conn, tabla: str, columnas: list, filas: list, page_size: int 
         cur.close()
 
 
-def inicializar_esquema_completo(conn):
+def inicializar_esquema_completo(conn, forzar: bool = False):
     a_pg = es_postgres(conn)
+    clave = ("pg", ESQUEMA_PG) if a_pg else ("sqlite", RUTA_SQLITE_DEFAULT)
+    if not forzar and clave in _ESQUEMAS_INICIALIZADOS:
+        return
+
     cur = conn.cursor()
     try:
         if a_pg:
-            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {ESQUEMA_PG};")
-            cur.execute(f"SET search_path TO {ESQUEMA_PG}, public;")
+            cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{ESQUEMA_PG}";')
+            cur.execute(f'SET search_path TO "{ESQUEMA_PG}", public;')
             cur.execute(f"""
-                CREATE TABLE IF NOT EXISTS {ESQUEMA_PG}.dim_archivos_cargados (
+                CREATE TABLE IF NOT EXISTS "{ESQUEMA_PG}".dim_archivos_cargados (
                     fecha_operacion TEXT,
                     codigo_osom TEXT,
                     pais TEXT,
@@ -242,14 +255,14 @@ def inicializar_esquema_completo(conn):
                 );
             """)
             cur.execute(f"""
-                CREATE TABLE IF NOT EXISTS {ESQUEMA_PG}.dim_catalogo_agentes (
+                CREATE TABLE IF NOT EXISTS "{ESQUEMA_PG}".dim_catalogo_agentes (
                     codigo_agente TEXT PRIMARY KEY,
                     nombre_agente TEXT,
                     pais TEXT
                 );
             """)
             cur.execute(f"""
-                CREATE TABLE IF NOT EXISTS {ESQUEMA_PG}.dim_precios_ofertas_horarios (
+                CREATE TABLE IF NOT EXISTS "{ESQUEMA_PG}".dim_precios_ofertas_horarios (
                     id SERIAL PRIMARY KEY,
                     fecha_operacion TEXT,
                     fecha_hora TEXT,
@@ -261,7 +274,7 @@ def inicializar_esquema_completo(conn):
                 );
             """)
             cur.execute(f"""
-                CREATE TABLE IF NOT EXISTS {ESQUEMA_PG}.fact_precios_exante (
+                CREATE TABLE IF NOT EXISTS "{ESQUEMA_PG}".fact_precios_exante (
                     id SERIAL PRIMARY KEY,
                     fecha_operacion TEXT NOT NULL,
                     fecha_hora TEXT NOT NULL,
@@ -270,7 +283,7 @@ def inicializar_esquema_completo(conn):
                 );
             """)
             cur.execute(f"""
-                CREATE TABLE IF NOT EXISTS {ESQUEMA_PG}.fact_oportunidad_top (
+                CREATE TABLE IF NOT EXISTS "{ESQUEMA_PG}".fact_oportunidad_top (
                     id SERIAL PRIMARY KEY,
                     fecha_operacion TEXT NOT NULL,
                     fecha_hora TEXT NOT NULL,
@@ -286,7 +299,7 @@ def inicializar_esquema_completo(conn):
                 );
             """)
             cur.execute(f"""
-                CREATE TABLE IF NOT EXISTS {ESQUEMA_PG}.fact_contratos_tcp (
+                CREATE TABLE IF NOT EXISTS "{ESQUEMA_PG}".fact_contratos_tcp (
                     id SERIAL PRIMARY KEY,
                     fecha_operacion TEXT NOT NULL,
                     fecha_hora TEXT NOT NULL,
@@ -386,6 +399,7 @@ def inicializar_esquema_completo(conn):
                 );
             """)
         conn.commit()
+        _ESQUEMAS_INICIALIZADOS.add(clave)
     except Exception:
         try:
             conn.rollback()
