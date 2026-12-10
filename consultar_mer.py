@@ -8,7 +8,7 @@ from reportlab.lib.pagesizes import letter
 from reportlab.lib.units import cm
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Image, Paragraph, Spacer
 from reportlab.lib.styles import ParagraphStyle
-from reportlab.lib.enums import TA_CENTER, TA_LEFT
+from reportlab.lib.enums import TA_CENTER
 
 from db_mer import obtener_conexion, ejecutar_consulta_df
 
@@ -26,9 +26,6 @@ MESES_CORTOS_ES = {
     7: "jul", 8: "ago", 9: "sep", 10: "oct", 11: "nov", 12: "dic"
 }
 
-# Regla MER: En TCP, cuando Tipo Contrato = 'CNFFF' y Tipo Oferta = 'O.I. Flexibilidad'
-# con MW Predespachados != 0, esa energía flexibilizada se asigna a Ventas de Oportunidad
-# (sin restar las compras 'r' de Contratos, pero sin duplicarla en Ventas Contratos 'i').
 CONDICION_FLEX_CNFFF_SQL = """
     UPPER(TRIM(COALESCE(tipo_contrato, ''))) = 'CNFFF'
     AND LOWER(TRIM(COALESCE(tipo_oferta, ''))) = 'o.i. flexibilidad'
@@ -64,6 +61,70 @@ def obtener_diccionario_agentes(conn):
         return {}
 
 
+def _completar_precio_exante_desde_pex(conn, df, f_ini, f_fin):
+    """Completa Precio_ExAnte_USD usando fact_precios_exante cuando venga nulo o cero."""
+    if df.empty or "Precio_ExAnte_USD" not in df.columns or "Fecha" not in df.columns or "Hora" not in df.columns:
+        return df
+
+    try:
+        df_pex = ejecutar_consulta_df(
+            """
+            SELECT fecha_operacion AS fecha,
+                   strftime('%H', fecha_hora) || ':00' AS hora,
+                   TRIM(CAST(codigo_nodo AS TEXT)) AS nodo,
+                   AVG(precio_exante_usd) AS precio_pex
+            FROM fact_precios_exante
+            WHERE fecha_operacion BETWEEN ? AND ?
+            GROUP BY fecha_operacion, strftime('%H', fecha_hora), TRIM(CAST(codigo_nodo AS TEXT))
+            """,
+            conn,
+            params=[f_ini, f_fin],
+        )
+    except Exception:
+        return df
+
+    if df_pex.empty:
+        return df
+
+    mapa_fh_nodo = {}
+    mapa_fh = {}
+    for _, r in df_pex.iterrows():
+        f_s = str(r["fecha"])[:10]
+        h_s = str(r["hora"]).strip()
+        nd = limpiar_codigo(r["nodo"])
+        pr = float(r["precio_pex"] or 0.0)
+        if pr > 0:
+            if nd:
+                mapa_fh_nodo[(f_s, h_s, nd)] = pr
+            mapa_fh.setdefault((f_s, h_s), []).append(pr)
+
+    mapa_fh_prom = {k: sum(v) / len(v) for k, v in mapa_fh.items() if v}
+
+    def _resolver_fila(row):
+        actual = float(row["Precio_ExAnte_USD"] or 0.0)
+        if abs(actual) > 1e-9:
+            return actual
+        f_s = str(row["Fecha"])[:10]
+        h_s = str(row["Hora"]).strip()
+        for col_nd in ("Codigo_Nodo", "codigo_nodo", "Punto_Medida", "Agente_Nacional"):
+            if col_nd in row and pd.notna(row[col_nd]):
+                raw_nd = str(row[col_nd]).strip()
+                if raw_nd in mapa_fh_nodo.get((f_s, h_s, limpiar_codigo(raw_nd)), {}):
+                    pass
+                c_nd = limpiar_codigo(raw_nd)
+                if (f_s, h_s, c_nd) in mapa_fh_nodo:
+                    return mapa_fh_nodo[(f_s, h_s, c_nd)]
+                for parte in raw_nd.replace("-", "_").split("_"):
+                    p_clean = limpiar_codigo(parte)
+                    if p_clean and (f_s, h_s, p_clean) in mapa_fh_nodo:
+                        return mapa_fh_nodo[(f_s, h_s, p_clean)]
+        return mapa_fh_prom.get((f_s, h_s), actual)
+
+    df = df.copy()
+    df["Precio_ExAnte_USD"] = df.apply(_resolver_fila, axis=1)
+    return df
+
+
 def construir_df_balance_horario(conn, f_ini, f_fin, pais_cod=None):
     params = [f_ini, f_fin]
     cond_pais = ""
@@ -71,7 +132,6 @@ def construir_df_balance_horario(conn, f_ini, f_fin, pais_cod=None):
         cond_pais = " AND pais = ?"
         params.append(pais_cod)
 
-    # Compras ('r') se mantienen íntegras; en Ventas ('i') de TCP se excluyen las flexibilizadas a Oportunidad
     df_tcp = ejecutar_consulta_df(f"""
         SELECT date(fecha_hora) AS fecha,
                strftime('%H', fecha_hora) AS hora,
@@ -93,7 +153,6 @@ def construir_df_balance_horario(conn, f_ini, f_fin, pais_cod=None):
         GROUP BY date(fecha_hora), strftime('%H', fecha_hora), LOWER(TRIM(tipo_transaccion))
     """, conn, params=params)
 
-    # Ventas de Oportunidad provenientes de CNFFF + O.I. Flexibilidad en TCP
     df_flex_ventas = ejecutar_consulta_df(f"""
         SELECT date(fecha_hora) AS fecha,
                strftime('%H', fecha_hora) AS hora,
@@ -155,7 +214,11 @@ def construir_df_tcp_agente_contraparte(conn, f_ini, f_fin, pais_cod=None):
                END AS operacion,
                SUM(mw_requerida) AS mwh_requeridos,
                SUM(mw_declarada) AS mwh_declarados,
-               AVG(precio_exante) AS precio_exante_usd,
+               CASE
+                   WHEN SUM(ABS(COALESCE(mw_predespachados, 0))) > 1e-9
+                   THEN SUM(COALESCE(precio_exante, 0) * ABS(COALESCE(mw_predespachados, 0))) / SUM(ABS(COALESCE(mw_predespachados, 0)))
+                   ELSE AVG(precio_exante)
+               END AS precio_exante_usd,
                SUM(mw_predespachados) AS mwh_predespachados
         FROM fact_contratos_tcp
         WHERE date(fecha_hora) BETWEEN ? AND ? {cond_pais}
@@ -188,6 +251,7 @@ def construir_df_tcp_agente_contraparte(conn, f_ini, f_fin, pais_cod=None):
         "mwh_predespachados": "MWh_Predespachados",
     })
     df["Fecha"] = df["Fecha"].astype(str).str[:10]
+    df = _completar_precio_exante_desde_pex(conn, df, f_ini, f_fin)
 
     mapa_ag = obtener_diccionario_agentes(conn)
     df["Nombre_Agente"] = df["Agente_Nacional"].map(mapa_ag).fillna("")
@@ -221,7 +285,11 @@ def construir_df_top_agente_hora(conn, f_ini, f_fin, pais_cod=None):
                END AS operacion,
                SUM(mw_requerida) AS mwh_requeridos,
                SUM(mw_declarada) AS mwh_declarados,
-               AVG(precio_exante) AS precio_exante_usd,
+               CASE
+                   WHEN SUM(ABS(COALESCE(mw_predespachados, 0))) > 1e-9
+                   THEN SUM(COALESCE(precio_exante, 0) * ABS(COALESCE(mw_predespachados, 0))) / SUM(ABS(COALESCE(mw_predespachados, 0)))
+                   ELSE AVG(precio_exante)
+               END AS precio_exante_usd,
                SUM(mw_predespachados) AS mwh_predespachados
         FROM fact_oportunidad_top
         WHERE date(fecha_hora) BETWEEN ? AND ? {cond_pais}
@@ -242,7 +310,11 @@ def construir_df_top_agente_hora(conn, f_ini, f_fin, pais_cod=None):
                'Venta (Inyección) [Flex. CNFFF]' AS operacion,
                SUM(mw_requerida) AS mwh_requeridos,
                SUM(mw_declarada) AS mwh_declarados,
-               AVG(precio_exante) AS precio_exante_usd,
+               CASE
+                   WHEN SUM(ABS(COALESCE(mw_predespachados, 0))) > 1e-9
+                   THEN SUM(COALESCE(precio_exante, 0) * ABS(COALESCE(mw_predespachados, 0))) / SUM(ABS(COALESCE(mw_predespachados, 0)))
+                   ELSE AVG(precio_exante)
+               END AS precio_exante_usd,
                SUM(ABS(mw_predespachados)) AS mwh_predespachados
         FROM fact_contratos_tcp
         WHERE date(fecha_hora) BETWEEN ? AND ? {cond_pais}
@@ -268,6 +340,7 @@ def construir_df_top_agente_hora(conn, f_ini, f_fin, pais_cod=None):
         "mwh_predespachados": "MWh_Predespachados",
     })
     df["Fecha"] = df["Fecha"].astype(str).str[:10]
+    df = _completar_precio_exante_desde_pex(conn, df, f_ini, f_fin)
 
     mapa_ag = obtener_diccionario_agentes(conn)
     df["Nombre_Agente"] = df["Agente_Nacional"].map(mapa_ag).fillna("")
