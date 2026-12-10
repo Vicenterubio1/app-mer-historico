@@ -93,7 +93,7 @@ def _completar_precio_exante_desde_pex(conn, df, f_ini, f_fin):
         h_s = str(r["hora"]).strip()
         nd = limpiar_codigo(r["nodo"])
         pr = float(r["precio_pex"] or 0.0)
-        if pr > 0:
+        if abs(pr) > 1e-9:
             if nd:
                 mapa_fh_nodo[(f_s, h_s, nd)] = pr
             mapa_fh.setdefault((f_s, h_s), []).append(pr)
@@ -109,8 +109,6 @@ def _completar_precio_exante_desde_pex(conn, df, f_ini, f_fin):
         for col_nd in ("Codigo_Nodo", "codigo_nodo", "Punto_Medida", "Agente_Nacional"):
             if col_nd in row and pd.notna(row[col_nd]):
                 raw_nd = str(row[col_nd]).strip()
-                if raw_nd in mapa_fh_nodo.get((f_s, h_s, limpiar_codigo(raw_nd)), {}):
-                    pass
                 c_nd = limpiar_codigo(raw_nd)
                 if (f_s, h_s, c_nd) in mapa_fh_nodo:
                     return mapa_fh_nodo[(f_s, h_s, c_nd)]
