@@ -91,8 +91,13 @@ def _limpiar_str(val):
 def _a_float(val, default=0.0):
     if val is None or pd.isna(val):
         return float(default)
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = re.sub(r"[^\d.\-]", "", str(val).strip())
+    if not s or s in (".", "-"):
+        return float(default)
     try:
-        res = float(val)
+        res = float(s)
         return float(default) if pd.isna(res) else res
     except Exception:
         return float(default)
