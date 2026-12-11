@@ -31,7 +31,7 @@ RUTA_SQLITE_DEFAULT = os.getenv("MER_SQLITE_PATH", "mer_historico.db")
 _ESQUEMAS_INICIALIZADOS = set()
 
 
-def _obtener_dsn_pg():
+def _obtener_dsn_pg() -> str:
     url = os.getenv("DATABASE_URL") or os.getenv("SUPABASE_DB_URL") or ""
     if not url and st is not None:
         try:
@@ -47,16 +47,20 @@ def _obtener_dsn_pg():
                     url = f"postgresql://{user}:{password}@{host}:{port}/{dbname}"
         except Exception:
             pass
-    return url.strip()
+    return (url or "").strip()
 
 
 def es_postgres(conn) -> bool:
     if conn is None:
-        return False
+        return bool(_obtener_dsn_pg())
     raw = getattr(conn, "_conn", conn)
     mod = (type(raw).__module__ or "").lower()
     name = (type(raw).__name__ or "").lower()
-    return "psycopg2" in mod or "postgres" in mod or "pg" in mod or "pgconnection" in name
+    if "psycopg2" in mod or "postgres" in mod or "pg" in mod:
+        return True
+    if hasattr(raw, "get_dsn_parameters") or hasattr(raw, "info"):
+        return True
+    return bool(_obtener_dsn_pg())
 
 
 def _convertir_placeholders(sql: str, a_pg: bool) -> str:
@@ -163,7 +167,7 @@ def ejecutar_sql(cur_o_conn, sql: str, params=None):
     es_conn = hasattr(cur_o_conn, "cursor")
     conn = cur_o_conn if es_conn else None
     cur = cur_o_conn.cursor() if es_conn else cur_o_conn
-    a_pg = es_postgres(conn) if conn is not None else ("psycopg2" in type(cur).__module__)
+    a_pg = es_postgres(conn) if conn is not None else ("psycopg2" in type(cur).__module__ or bool(_obtener_dsn_pg()))
     query = _convertir_placeholders(sql, a_pg)
     if params:
         cur.execute(query, params)
