@@ -6,7 +6,12 @@ import zipfile
 from datetime import datetime, time, timedelta
 import pandas as pd
 
-from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres
+try:
+    from psycopg2.extras import execute_values
+except Exception:
+    execute_values = None
+
+from db_mer import ejecutar_consulta_df, ejecutar_sql, es_postgres, _convertir_placeholders
 from ofertas_mer import _canonizar_nodo, expandir_alias_nodo, listar_nodos_ofertas_disponibles
 
 TARIFA_POTENCIA_6GPANAM = 8780.0  # US$/MW-mes
@@ -21,6 +26,8 @@ MAPA_PTO_NODO_OFERTA = {
     "3_3310_006": "PRADOS",
 }
 
+_TABLAS_POTENCIA_ASEGURADAS = set()
+
 
 def _tabla_ofertas_ref(conn):
     return "mer.dim_precios_ofertas_horarios" if es_postgres(conn) else "dim_precios_ofertas_horarios"
@@ -30,57 +37,65 @@ def _tabla_reduccion_ref(conn):
     return "mer.fact_reduccion_contratos" if es_postgres(conn) else "fact_reduccion_contratos"
 
 
-def asegurar_tablas_potencia(conn):
+def asegurar_tablas_potencia(conn, forzar: bool = False):
+    a_pg = es_postgres(conn)
+    clave = ("pg", "mer") if a_pg else ("sqlite", "mer")
+    if not forzar and clave in _TABLAS_POTENCIA_ASEGURADAS:
+        return
+
     try:
         conn.rollback()
     except Exception:
         pass
 
     cur = conn.cursor()
-    tbl_red = _tabla_reduccion_ref(conn)
-    tbl_pot = "mer.fact_potencia_horaria_mer" if es_postgres(conn) else "fact_potencia_horaria_mer"
+    try:
+        tbl_red = _tabla_reduccion_ref(conn)
+        tbl_pot = "mer.fact_potencia_horaria_mer" if a_pg else "fact_potencia_horaria_mer"
 
-    if es_postgres(conn):
-        ejecutar_sql(cur, "CREATE SCHEMA IF NOT EXISTS mer")
+        if a_pg:
+            ejecutar_sql(cur, "CREATE SCHEMA IF NOT EXISTS mer")
 
-    ejecutar_sql(
-        cur,
-        f"""
-        CREATE TABLE IF NOT EXISTS {tbl_red} (
-            fecha_operacion TEXT NOT NULL,
-            fecha_hora TEXT NOT NULL,
-            codigo_osom TEXT NOT NULL,
-            pais TEXT,
-            codigo_agente TEXT,
-            agente_contraparte TEXT,
-            codigo_contrato TEXT,
-            punto_medida TEXT,
-            mw_programados DOUBLE PRECISION DEFAULT 0,
-            mw_reducidos DOUBLE PRECISION DEFAULT 0,
-            motivo TEXT DEFAULT '',
-            PRIMARY KEY (fecha_hora, codigo_osom, codigo_agente, agente_contraparte, codigo_contrato, punto_medida)
+        ejecutar_sql(
+            cur,
+            f"""
+            CREATE TABLE IF NOT EXISTS {tbl_red} (
+                fecha_operacion TEXT NOT NULL,
+                fecha_hora TEXT NOT NULL,
+                codigo_osom TEXT NOT NULL,
+                pais TEXT,
+                codigo_agente TEXT,
+                agente_contraparte TEXT,
+                codigo_contrato TEXT,
+                punto_medida TEXT,
+                mw_programados DOUBLE PRECISION DEFAULT 0,
+                mw_reducidos DOUBLE PRECISION DEFAULT 0,
+                motivo TEXT DEFAULT '',
+                PRIMARY KEY (fecha_hora, codigo_osom, codigo_agente, agente_contraparte, codigo_contrato, punto_medida)
+            )
+            """,
         )
-        """,
-    )
-    ejecutar_sql(
-        cur,
-        f"""
-        CREATE TABLE IF NOT EXISTS {tbl_pot} (
-            fecha_operacion TEXT NOT NULL,
-            fecha_hora TEXT NOT NULL,
-            punto_medida TEXT NOT NULL,
-            mw_contrato DOUBLE PRECISION DEFAULT 0,
-            mw_ofertados DOUBLE PRECISION DEFAULT 0,
-            mw_tcp DOUBLE PRECISION DEFAULT 0,
-            mw_reducidos DOUBLE PRECISION DEFAULT 0,
-            factor_disponibilidad DOUBLE PRECISION DEFAULT 1.0,
-            fuente TEXT DEFAULT 'OFERTA',
-            PRIMARY KEY (fecha_hora, punto_medida)
+        ejecutar_sql(
+            cur,
+            f"""
+            CREATE TABLE IF NOT EXISTS {tbl_pot} (
+                fecha_operacion TEXT NOT NULL,
+                fecha_hora TEXT NOT NULL,
+                punto_medida TEXT NOT NULL,
+                mw_contrato DOUBLE PRECISION DEFAULT 0,
+                mw_ofertados DOUBLE PRECISION DEFAULT 0,
+                mw_tcp DOUBLE PRECISION DEFAULT 0,
+                mw_reducidos DOUBLE PRECISION DEFAULT 0,
+                factor_disponibilidad DOUBLE PRECISION DEFAULT 1.0,
+                fuente TEXT DEFAULT 'OFERTA',
+                PRIMARY KEY (fecha_hora, punto_medida)
+            )
+            """,
         )
-        """,
-    )
-    conn.commit()
-    cur.close()
+        conn.commit()
+        _TABLAS_POTENCIA_ASEGURADAS.add(clave)
+    finally:
+        cur.close()
 
 
 def _sin_tildes(texto):
@@ -183,6 +198,47 @@ def _variantes_compactas(texto):
     return {base, compacto}
 
 
+def _guardar_lote_reducciones(conn, cur, tbl_red, filas):
+    if not filas:
+        return 0
+    a_pg = es_postgres(conn)
+    sql_pg = f"""
+        INSERT INTO {tbl_red} (
+            fecha_operacion, fecha_hora, codigo_osom, pais,
+            codigo_agente, agente_contraparte, codigo_contrato, punto_medida,
+            mw_programados, mw_reducidos, motivo
+        )
+        VALUES %s
+        ON CONFLICT (fecha_hora, codigo_osom, codigo_agente, agente_contraparte, codigo_contrato, punto_medida)
+        DO UPDATE SET
+            mw_programados = EXCLUDED.mw_programados,
+            mw_reducidos = EXCLUDED.mw_reducidos,
+            motivo = EXCLUDED.motivo
+    """
+    if a_pg and execute_values is not None:
+        execute_values(cur, sql_pg, filas, page_size=1000)
+        return len(filas)
+
+    sql_sqlite = _convertir_placeholders(
+        f"""
+        INSERT INTO {tbl_red} (
+            fecha_operacion, fecha_hora, codigo_osom, pais,
+            codigo_agente, agente_contraparte, codigo_contrato, punto_medida,
+            mw_programados, mw_reducidos, motivo
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (fecha_hora, codigo_osom, codigo_agente, agente_contraparte, codigo_contrato, punto_medida)
+        DO UPDATE SET
+            mw_programados = excluded.mw_programados,
+            mw_reducidos = excluded.mw_reducidos,
+            motivo = excluded.motivo
+        """,
+        a_pg,
+    )
+    cur.executemany(sql_sqlite, filas)
+    return len(filas)
+
+
 def parsear_y_guardar_reduccion_contratos(conn, xl_file, fecha_operacion, codigo_osom, pais):
     asegurar_tablas_potencia(conn)
     tbl_red = _tabla_reduccion_ref(conn)
@@ -196,131 +252,119 @@ def parsear_y_guardar_reduccion_contratos(conn, xl_file, fecha_operacion, codigo
             break
 
     cur = conn.cursor()
-    ejecutar_sql(
-        cur,
-        f"DELETE FROM {tbl_red} WHERE fecha_operacion = ? AND codigo_osom = ?",
-        (f_op_iso, codigo_osom),
-    )
+    try:
+        ejecutar_sql(
+            cur,
+            f"DELETE FROM {tbl_red} WHERE fecha_operacion = ? AND codigo_osom = ?",
+            (f_op_iso, codigo_osom),
+        )
 
-    if not hoja_red:
-        conn.commit()
-        cur.close()
-        return 0
+        if not hoja_red:
+            conn.commit()
+            return 0
 
-    df_raw = pd.read_excel(xl_file, sheet_name=hoja_red, header=None)
-    if df_raw.empty:
-        conn.commit()
-        cur.close()
-        return 0
+        df_raw = pd.read_excel(xl_file, sheet_name=hoja_red, header=None, engine="openpyxl")
+        if df_raw.empty:
+            conn.commit()
+            return 0
 
-    fila_header = None
-    for idx, row in df_raw.iterrows():
-        vals = [_sin_tildes(_limpiar_str(v)).upper() for v in row.tolist()]
-        if any("PERIODO" in v or "HORA" in v for v in vals) and any(
-            "REQUERIDA" in v or "CONTRATO" in v or "REDUC" in v for v in vals
-        ):
-            fila_header = idx
-            break
+        fila_header = None
+        for idx, row in df_raw.iterrows():
+            vals = [_sin_tildes(_limpiar_str(v)).upper() for v in row.tolist()]
+            if any("PERIODO" in v or "HORA" in v for v in vals) and any(
+                "REQUERIDA" in v or "CONTRATO" in v or "REDUC" in v for v in vals
+            ):
+                fila_header = idx
+                break
 
-    if fila_header is None:
-        conn.commit()
-        cur.close()
-        return 0
+        if fila_header is None:
+            conn.commit()
+            return 0
 
-    df = pd.read_excel(xl_file, sheet_name=hoja_red, header=fila_header)
-    df.columns = [re.sub(r"\s+", " ", _sin_tildes(_limpiar_str(c)).upper()).strip() for c in df.columns]
+        df = pd.read_excel(xl_file, sheet_name=hoja_red, header=fila_header, engine="openpyxl")
+        df.columns = [re.sub(r"\s+", " ", _sin_tildes(_limpiar_str(c)).upper()).strip() for c in df.columns]
 
-    def _buscar_col(patrones):
-        for p in patrones:
-            for c in df.columns:
-                if p in c:
-                    return c
-        return None
+        def _buscar_col(patrones):
+            for p in patrones:
+                for c in df.columns:
+                    if p in c:
+                        return c
+            return None
 
-    col_per = _buscar_col(["PERIODO", "HORA"])
-    col_ag_ret = _buscar_col(["AGENTE DE RETIRO", "AGENTE NACIONAL", "AGENTE"])
-    col_cp = _buscar_col(["AGENTE TITULAR", "AGENTE DE INYECCION", "CONTRAPARTE"])
-    col_cto = _buscar_col(["CODIGO CONTRATO", "CONTRATO"])
-    col_pto_ret = _buscar_col(["PUNTO DE MEDIDA RETIRO", "PUNTO RETIRO", "PUNTO DE MEDIDA", "NODO"])
-    col_ini = _buscar_col(["MW ENERGIA REQUERIDA INICIAL", "ENERGIA REQUERIDA INICIAL", "INICIAL", "PROGRAMAD"])
-    col_fin = _buscar_col(["MW ENERGIA REQUERIDA FINAL", "ENERGIA REQUERIDA FINAL", "FINAL"])
-    col_red = _buscar_col(["MW REDUC", "REDUC", "RECORT"])
-    col_mot = _buscar_col(["CAUSA DE REDUCCION", "MOTIVO", "CAUSA"])
+        col_per = _buscar_col(["PERIODO", "HORA"])
+        col_ag_ret = _buscar_col(["AGENTE DE RETIRO", "AGENTE NACIONAL", "AGENTE"])
+        col_cp = _buscar_col(["AGENTE TITULAR", "AGENTE DE INYECCION", "CONTRAPARTE"])
+        col_cto = _buscar_col(["CODIGO CONTRATO", "CONTRATO"])
+        col_pto_ret = _buscar_col(["PUNTO DE MEDIDA RETIRO", "PUNTO RETIRO", "PUNTO DE MEDIDA", "NODO"])
+        col_ini = _buscar_col(["MW ENERGIA REQUERIDA INICIAL", "ENERGIA REQUERIDA INICIAL", "INICIAL", "PROGRAMAD"])
+        col_fin = _buscar_col(["MW ENERGIA REQUERIDA FINAL", "ENERGIA REQUERIDA FINAL", "FINAL"])
+        col_red = _buscar_col(["MW REDUC", "REDUC", "RECORT"])
+        col_mot = _buscar_col(["CAUSA DE REDUCCION", "MOTIVO", "CAUSA"])
 
-    if not col_per:
-        conn.commit()
-        cur.close()
-        return 0
+        if not col_per:
+            conn.commit()
+            return 0
 
-    insertados = 0
-    for _, r in df.iterrows():
-        hora_str = _normalizar_periodo_a_hora(r.get(col_per))
-        if not hora_str:
-            continue
+        dedup_filas = {}
+        for r in df.itertuples(index=False):
+            hora_str = _normalizar_periodo_a_hora(getattr(r, col_per.replace(" ", "_").replace("-", "_"), None) if hasattr(r, col_per) else r[df.columns.get_loc(col_per)])
+            if not hora_str:
+                continue
 
-        ag = _limpiar_str(r.get(col_ag_ret)).upper() if col_ag_ret else ""
-        cp = _limpiar_str(r.get(col_cp)).upper() if col_cp else ""
-        cto = _limpiar_str(r.get(col_cto)).upper() if col_cto else ""
-        pto = _limpiar_str(r.get(col_pto_ret)).upper() if col_pto_ret else ""
-        mot = _limpiar_str(r.get(col_mot)) if col_mot else ""
+            def _val_col(col_name):
+                if not col_name:
+                    return None
+                return r[df.columns.get_loc(col_name)]
 
-        mw_ini = pd.to_numeric(r.get(col_ini), errors="coerce") if col_ini else None
-        mw_fin = pd.to_numeric(r.get(col_fin), errors="coerce") if col_fin else None
-        mw_red_col = pd.to_numeric(r.get(col_red), errors="coerce") if col_red else None
+            ag = _limpiar_str(_val_col(col_ag_ret)).upper() if col_ag_ret else ""
+            cp = _limpiar_str(_val_col(col_cp)).upper() if col_cp else ""
+            cto = _limpiar_str(_val_col(col_cto)).upper() if col_cto else ""
+            pto = _limpiar_str(_val_col(col_pto_ret)).upper() if col_pto_ret else ""
+            mot = _limpiar_str(_val_col(col_mot)) if col_mot else ""
 
-        ini_val = abs(float(mw_ini)) if mw_ini is not None and pd.notna(mw_ini) else 0.0
-        if mw_fin is not None and pd.notna(mw_fin):
-            fin_val = max(0.0, float(mw_fin))
-        elif mw_red_col is not None and pd.notna(mw_red_col) and ini_val > 0:
-            fin_val = max(0.0, ini_val - abs(float(mw_red_col)))
-        else:
-            continue
+            mw_ini = pd.to_numeric(_val_col(col_ini), errors="coerce") if col_ini else None
+            mw_fin = pd.to_numeric(_val_col(col_fin), errors="coerce") if col_fin else None
+            mw_red_col = pd.to_numeric(_val_col(col_red), errors="coerce") if col_red else None
 
-        if ini_val <= 1e-9 and fin_val <= 1e-9 and not pto:
-            continue
+            ini_val = abs(float(mw_ini)) if mw_ini is not None and pd.notna(mw_ini) else 0.0
+            if mw_fin is not None and pd.notna(mw_fin):
+                fin_val = max(0.0, float(mw_fin))
+            elif mw_red_col is not None and pd.notna(mw_red_col) and ini_val > 0:
+                fin_val = max(0.0, ini_val - abs(float(mw_red_col)))
+            else:
+                continue
 
-        fecha_hora = f"{f_op_iso} {hora_str}"
-        try:
-            ejecutar_sql(
-                cur,
-                f"""
-                INSERT INTO {tbl_red} (
-                    fecha_operacion, fecha_hora, codigo_osom, pais,
-                    codigo_agente, agente_contraparte, codigo_contrato, punto_medida,
-                    mw_programados, mw_reducidos, motivo
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (fecha_hora, codigo_osom, codigo_agente, agente_contraparte, codigo_contrato, punto_medida)
-                DO UPDATE SET
-                    mw_programados = excluded.mw_programados,
-                    mw_reducidos = excluded.mw_reducidos,
-                    motivo = excluded.motivo
-                """,
-                (
-                    f_op_iso,
-                    fecha_hora,
-                    codigo_osom,
-                    pais,
-                    ag,
-                    cp,
-                    cto,
-                    pto,
-                    ini_val,
-                    fin_val,
-                    mot,
-                ),
+            if ini_val <= 1e-9 and fin_val <= 1e-9 and not pto:
+                continue
+
+            fecha_hora = f"{f_op_iso} {hora_str}"
+            clave_pk = (fecha_hora, codigo_osom, ag, cp, cto, pto)
+            dedup_filas[clave_pk] = (
+                f_op_iso,
+                fecha_hora,
+                codigo_osom,
+                pais,
+                ag,
+                cp,
+                cto,
+                pto,
+                ini_val,
+                fin_val,
+                mot,
             )
-            insertados += 1
-        except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            continue
 
-    conn.commit()
-    cur.close()
-    return insertados
+        filas = list(dedup_filas.values())
+        insertados = _guardar_lote_reducciones(conn, cur, tbl_red, filas) if filas else 0
+        conn.commit()
+        return insertados
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        cur.close()
 
 
 def sincronizar_reducciones_desde_zip_o_carpeta(conn, origen_path):
@@ -347,7 +391,7 @@ def sincronizar_reducciones_desde_zip_o_carpeta(conn, origen_path):
             oso = m_oso.group(1) if m_oso else "EOR"
             pais = {"HN": "HN", "GT": "GT", "SV": "SV", "NI": "NI", "CR": "CR", "PA": "PA"}.get(oso[:2], "HN")
             try:
-                xl = pd.ExcelFile(os.path.join(root, fn))
+                xl = pd.ExcelFile(os.path.join(root, fn), engine="openpyxl")
                 total += parsear_y_guardar_reduccion_contratos(conn, xl, f_op, oso, pais)
             except Exception:
                 continue
@@ -377,6 +421,8 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
     mes_int = int(mes)
     ultimo_dia = calendar.monthrange(anio_int, mes_int)[1]
     prefijo_mes = f"{anio_int:04d}-{mes_int:02d}"
+    fecha_ini = f"{prefijo_mes}-01"
+    fecha_fin = f"{prefijo_mes}-{ultimo_dia:02d}"
     horas_totales = float(ultimo_dia * 24)
     potencia_base_mwh = mw_base * horas_totales
 
@@ -405,7 +451,7 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
         candidatos_norm |= _variantes_compactas(c)
     candidatos_norm |= _variantes_compactas(pto)
 
-    # 1. Reducciones de contrato por fecha_hora
+    # 1. Reducciones de contrato por fecha_hora en el mes consultado
     tbl_red = _tabla_reduccion_ref(conn)
     red_por_fh = {}
     df_red = _safe_df(
@@ -416,28 +462,29 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                COALESCE(mw_programados, 0.0) AS mw_programados,
                COALESCE(mw_reducidos, 0.0) AS mw_reducidos
           FROM {tbl_red}
+         WHERE fecha_operacion >= ? AND fecha_operacion <= ?
         """,
-        [],
+        (fecha_ini, fecha_fin),
     )
     if not df_red.empty:
-        for _, r in df_red.iterrows():
-            f_op = _normalizar_fecha_iso(r.get("fecha_operacion")) or _fh_clave(r.get("fecha_hora"))[:10]
+        for r in df_red.itertuples(index=False):
+            f_op = _normalizar_fecha_iso(r.fecha_operacion) or _fh_clave(r.fecha_hora)[:10]
             if not f_op or not f_op.startswith(prefijo_mes):
                 continue
 
-            pto_r = _limpiar_str(r.get("punto_medida")).upper()
+            pto_r = _limpiar_str(r.punto_medida).upper()
             vars_r = _variantes_compactas(pto_r) | _variantes_compactas(_canonizar_nodo(pto_r))
             if not (vars_r & candidatos_norm):
                 continue
 
-            ini_v = float(pd.to_numeric(r.get("mw_programados"), errors="coerce") or 0.0)
-            fin_v = float(pd.to_numeric(r.get("mw_reducidos"), errors="coerce") or 0.0)
+            ini_v = float(pd.to_numeric(r.mw_programados, errors="coerce") or 0.0)
+            fin_v = float(pd.to_numeric(r.mw_reducidos, errors="coerce") or 0.0)
             recorte = max(0.0, ini_v - fin_v)
             if recorte > 1e-9:
-                fh_k = _fh_clave(r.get("fecha_hora")) or f"{f_op} 00:00:00"
+                fh_k = _fh_clave(r.fecha_hora) or f"{f_op} 00:00:00"
                 red_por_fh[fh_k] = red_por_fh.get(fh_k, 0.0) + recorte
 
-    # 2. Disponibilidad horaria desde ofertas en BD
+    # 2. Disponibilidad horaria desde ofertas en BD en el mes consultado
     mapa_of = {}
     tbl_of = _tabla_ofertas_ref(conn)
     df_of = _safe_df(
@@ -447,21 +494,22 @@ def calcular_potencia_mensual_bd(conn, anio, mes, punto_medida, mw_base_default=
                hora,
                disponibilidad_mw
           FROM {tbl_of}
+         WHERE fecha_operacion >= ? AND fecha_operacion <= ?
         """,
-        [],
+        (fecha_ini, fecha_fin),
     )
     if not df_of.empty and "disponibilidad_mw" in df_of.columns:
-        for _, r in df_of.iterrows():
-            nd_raw = _limpiar_str(r.get("nodo")).upper()
+        for r in df_of.itertuples(index=False):
+            nd_raw = _limpiar_str(r.nodo).upper()
             nd_can = _canonizar_nodo(nd_raw)
             vars_nd = _variantes_compactas(nd_raw) | _variantes_compactas(nd_can)
             if not (vars_nd & candidatos_norm):
                 continue
-            f_op = _normalizar_fecha_iso(r.get("fecha_operacion"))
+            f_op = _normalizar_fecha_iso(r.fecha_operacion)
             if not f_op or not f_op.startswith(prefijo_mes):
                 continue
-            h_op = _normalizar_periodo_a_hora(r.get("hora"))
-            disp = pd.to_numeric(r.get("disponibilidad_mw"), errors="coerce")
+            h_op = _normalizar_periodo_a_hora(r.hora)
+            disp = pd.to_numeric(r.disponibilidad_mw, errors="coerce")
             if h_op and pd.notna(disp):
                 fh_of = f"{f_op} {h_op}"
                 mapa_of[fh_of] = max(mapa_of.get(fh_of, 0.0), max(0.0, float(disp)))
