@@ -318,10 +318,10 @@ def parsear_hoja_pexante(xl, fecha_op):
             value_name="_raw_val",
         )
         melted["_val"] = _limpiar_serie_numerica(melted["_raw_val"])
-        melted = melted.dropna(subset=["_val"])
+        melted["_h"] = melted["_col_h"].map(cols_horas)
+        melted = melted.dropna(subset=["_val", "_h"])
         if melted.empty:
             return pd.DataFrame()
-        melted["_h"] = melted["_col_h"].map(cols_horas)
         return pd.DataFrame({
             "fecha_operacion": fecha_op,
             "fecha_hora": fecha_op + " " + melted["_h"].astype(str) + ":00:00",
