@@ -153,8 +153,13 @@ class _ConexionPooledProxy:
             self._reemplazar_conexion_rota()
             return
         try:
-            if getattr(self._conn, "info", None) is not None and self._conn.info.status == psycopg2.extensions.STATUS_READY:
-                pass
+            status = getattr(self._conn, "status", None)
+            if psycopg2 is not None and status is not None:
+                if status not in (
+                    psycopg2.extensions.STATUS_READY,
+                    psycopg2.extensions.STATUS_BEGIN,
+                ):
+                    self._reemplazar_conexion_rota()
         except Exception:
             self._reemplazar_conexion_rota()
 
