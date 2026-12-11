@@ -239,9 +239,18 @@ def inicializar_esquema_completo(conn, forzar: bool = False):
     cur = conn.cursor()
     try:
         if a_pg:
-            cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{ESQUEMA_PG}";')
-            cur.execute(f'SET search_path TO "{ESQUEMA_PG}", public;')
-            cur.execute(f"""
+            try:
+                cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{ESQUEMA_PG}";')
+                cur.execute(f'SET search_path TO "{ESQUEMA_PG}", public;')
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                cur.execute(f'SET search_path TO "{ESQUEMA_PG}", public;')
+
+            ddl_pg = [
+                f"""
                 CREATE TABLE IF NOT EXISTS "{ESQUEMA_PG}".dim_archivos_cargados (
                     fecha_operacion TEXT,
                     codigo_osom TEXT,
@@ -253,15 +262,15 @@ def inicializar_esquema_completo(conn, forzar: bool = False):
                     fecha_publicacion_eor TEXT,
                     hash_archivo TEXT PRIMARY KEY
                 );
-            """)
-            cur.execute(f"""
+                """,
+                f"""
                 CREATE TABLE IF NOT EXISTS "{ESQUEMA_PG}".dim_catalogo_agentes (
                     codigo_agente TEXT PRIMARY KEY,
                     nombre_agente TEXT,
                     pais TEXT
                 );
-            """)
-            cur.execute(f"""
+                """,
+                f"""
                 CREATE TABLE IF NOT EXISTS "{ESQUEMA_PG}".dim_precios_ofertas_horarios (
                     id SERIAL PRIMARY KEY,
                     fecha_operacion TEXT,
@@ -272,8 +281,8 @@ def inicializar_esquema_completo(conn, forzar: bool = False):
                     tipo_transaccion TEXT,
                     precio_ofertado DOUBLE PRECISION
                 );
-            """)
-            cur.execute(f"""
+                """,
+                f"""
                 CREATE TABLE IF NOT EXISTS "{ESQUEMA_PG}".fact_precios_exante (
                     id SERIAL PRIMARY KEY,
                     fecha_operacion TEXT NOT NULL,
@@ -281,8 +290,8 @@ def inicializar_esquema_completo(conn, forzar: bool = False):
                     codigo_nodo TEXT NOT NULL,
                     precio_exante_usd DOUBLE PRECISION
                 );
-            """)
-            cur.execute(f"""
+                """,
+                f"""
                 CREATE TABLE IF NOT EXISTS "{ESQUEMA_PG}".fact_oportunidad_top (
                     id SERIAL PRIMARY KEY,
                     fecha_operacion TEXT NOT NULL,
@@ -297,8 +306,8 @@ def inicializar_esquema_completo(conn, forzar: bool = False):
                     precio_exante DOUBLE PRECISION,
                     mw_predespachados DOUBLE PRECISION
                 );
-            """)
-            cur.execute(f"""
+                """,
+                f"""
                 CREATE TABLE IF NOT EXISTS "{ESQUEMA_PG}".fact_contratos_tcp (
                     id SERIAL PRIMARY KEY,
                     fecha_operacion TEXT NOT NULL,
@@ -318,9 +327,21 @@ def inicializar_esquema_completo(conn, forzar: bool = False):
                     tipo_oferta TEXT DEFAULT '',
                     punto_medida_contraparte TEXT DEFAULT ''
                 );
-            """)
+                """,
+            ]
+            for stmt in ddl_pg:
+                try:
+                    cur.execute(stmt)
+                except Exception as exc:
+                    print(f"[AVISO DDL PG] {exc}")
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    cur.execute(f'SET search_path TO "{ESQUEMA_PG}", public;')
         else:
-            cur.execute("""
+            ddl_sqlite = [
+                """
                 CREATE TABLE IF NOT EXISTS dim_archivos_cargados (
                     fecha_operacion TEXT,
                     codigo_osom TEXT,
@@ -332,15 +353,15 @@ def inicializar_esquema_completo(conn, forzar: bool = False):
                     fecha_publicacion_eor TEXT,
                     hash_archivo TEXT PRIMARY KEY
                 );
-            """)
-            cur.execute("""
+                """,
+                """
                 CREATE TABLE IF NOT EXISTS dim_catalogo_agentes (
                     codigo_agente TEXT PRIMARY KEY,
                     nombre_agente TEXT,
                     pais TEXT
                 );
-            """)
-            cur.execute("""
+                """,
+                """
                 CREATE TABLE IF NOT EXISTS dim_precios_ofertas_horarios (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     fecha_operacion TEXT,
@@ -351,8 +372,8 @@ def inicializar_esquema_completo(conn, forzar: bool = False):
                     tipo_transaccion TEXT,
                     precio_ofertado REAL
                 );
-            """)
-            cur.execute("""
+                """,
+                """
                 CREATE TABLE IF NOT EXISTS fact_precios_exante (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     fecha_operacion TEXT NOT NULL,
@@ -360,8 +381,8 @@ def inicializar_esquema_completo(conn, forzar: bool = False):
                     codigo_nodo TEXT NOT NULL,
                     precio_exante_usd REAL
                 );
-            """)
-            cur.execute("""
+                """,
+                """
                 CREATE TABLE IF NOT EXISTS fact_oportunidad_top (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     fecha_operacion TEXT NOT NULL,
@@ -376,8 +397,8 @@ def inicializar_esquema_completo(conn, forzar: bool = False):
                     precio_exante REAL,
                     mw_predespachados REAL
                 );
-            """)
-            cur.execute("""
+                """,
+                """
                 CREATE TABLE IF NOT EXISTS fact_contratos_tcp (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     fecha_operacion TEXT NOT NULL,
@@ -397,7 +418,10 @@ def inicializar_esquema_completo(conn, forzar: bool = False):
                     tipo_oferta TEXT DEFAULT '',
                     punto_medida_contraparte TEXT DEFAULT ''
                 );
-            """)
+                """,
+            ]
+            for stmt in ddl_sqlite:
+                cur.execute(stmt)
         conn.commit()
         _ESQUEMAS_INICIALIZADOS.add(clave)
     except Exception:
