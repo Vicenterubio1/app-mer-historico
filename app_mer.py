@@ -6,6 +6,7 @@ import hmac
 import hashlib
 import tempfile
 import contextlib
+import traceback
 import calendar
 import zipfile
 import time
@@ -105,6 +106,7 @@ CLAVES_SESION_LIMPIABLES = [
     "xlsx_bytes",
     "xlsx_nombre",
     "ultimo_log_ingesta",
+    "ultimo_error_ingesta",
 ]
 
 
@@ -134,9 +136,28 @@ def limpiar_texto_catalogo(val):
 def asegurar_esquema(conn):
     """Garantiza que PostgreSQL apunte al esquema configurado (mer) en cada conexión."""
     if es_postgres(conn):
+        if hasattr(conn, "asegurar_search_path"):
+            conn.asegurar_search_path()
+            return
         cur_sp = conn.cursor()
-        cur_sp.execute(f"SET search_path TO {ESQUEMA_PG}, public")
-        cur_sp.close()
+        try:
+            cur_sp.execute(f"SET search_path TO {ESQUEMA_PG}, public")
+            conn.commit()
+        finally:
+            cur_sp.close()
+
+
+def _cerrar_conexion_segura(conn):
+    if conn is None:
+        return
+    try:
+        conn.rollback()
+    except Exception:
+        pass
+    try:
+        conn.close()
+    except Exception:
+        pass
 
 
 def limpiar_descarga(clave_bytes, clave_nombre):
@@ -286,8 +307,10 @@ def cargar_potencia_manual_cache(anio, mes, codigo_agente):
     try:
         asegurar_esquema(c)
         return obtener_potencia_manual_agente(c, int(anio), int(mes), codigo_agente)
+    except Exception:
+        return {}
     finally:
-        c.close()
+        _cerrar_conexion_segura(c)
 
 
 def guardar_potencia_manual_agente(
@@ -536,10 +559,6 @@ def _construir_filas_cargo_potencia_6gpanam(
 def cargar_horas_potencia_bd_cache(anio, mes, pto_1, mw_1, pto_2, mw_2):
     c = obtener_conexion()
     try:
-        try:
-            c.rollback()
-        except Exception:
-            pass
         asegurar_esquema(c)
         r1 = calcular_potencia_mensual_bd(c, int(anio), int(mes), pto_1, mw_base_default=float(mw_1))
         r2 = calcular_potencia_mensual_bd(c, int(anio), int(mes), pto_2, mw_base_default=float(mw_2))
@@ -570,7 +589,7 @@ def cargar_horas_potencia_bd_cache(anio, mes, pto_1, mw_1, pto_2, mw_2):
             },
         )
     finally:
-        c.close()
+        _cerrar_conexion_segura(c)
 
 
 def _sincronizar_horas_input(clave_widget, horas_bd):
@@ -657,7 +676,7 @@ def construir_libro_catalogo_cache():
             df_a_xl.to_excel(writer, sheet_name="Agentes", index=False)
         return buffer_cat.getvalue()
     finally:
-        c_xl_cat.close()
+        _cerrar_conexion_segura(c_xl_cat)
 
 
 # ==========================================
@@ -833,213 +852,220 @@ def inicializar_y_sincronizar_catalogo(conn):
     asegurar_tablas_potencia(conn)
     asegurar_tabla_potencia_manual(conn)
     cur = conn.cursor()
+    try:
+        if es_postgres(conn):
+            cur.execute("SET LOCAL statement_timeout = '15s'")
 
-    if es_postgres(conn):
-        cur.execute("SET LOCAL statement_timeout = '15s'")
-
-    print("[CAT] 1. Creando tablas catálogo...", flush=True)
-    ejecutar_sql(
-        cur,
-        """
-        CREATE TABLE IF NOT EXISTS dim_catalogo_nodos (
-            codigo_nodo TEXT PRIMARY KEY,
-            pais TEXT,
-            nombre_nodo TEXT DEFAULT '',
-            subestacion TEXT DEFAULT '',
-            nivel_kv TEXT DEFAULT ''
-        )
-        """,
-    )
-    ejecutar_sql(
-        cur,
-        """
-        CREATE TABLE IF NOT EXISTS dim_catalogo_agentes (
-            codigo_agente TEXT PRIMARY KEY,
-            pais TEXT,
-            nombre_agente TEXT DEFAULT '',
-            tipo_agente TEXT DEFAULT ''
-        )
-        """,
-    )
-    ejecutar_sql(
-        cur,
-        """
-        CREATE TABLE IF NOT EXISTS dim_agentes_nacionales (
-            codigo_agente TEXT PRIMARY KEY,
-            nombre_agente TEXT,
-            activo INTEGER DEFAULT 1
-        )
-        """,
-    )
-    ejecutar_sql(
-        cur,
-        """
-        CREATE TABLE IF NOT EXISTS dim_contratos_firmes (
-            codigo_contrato_firme TEXT PRIMARY KEY,
-            agente_autorizado TEXT NOT NULL,
-            agente_contraparte TEXT DEFAULT '',
-            descripcion TEXT DEFAULT '',
-            activo INTEGER DEFAULT 1
-        )
-        """,
-    )
-    print(f"[CAT] 1. OK ({time.perf_counter() - t_cat0:.2f}s)", flush=True)
-
-    t_s = time.perf_counter()
-    print("[CAT] 2. Limpiando textos nulos...", flush=True)
-    ejecutar_sql(
-        cur,
-        """
-        UPDATE dim_catalogo_agentes
-        SET nombre_agente = ''
-        WHERE LOWER(TRIM(COALESCE(nombre_agente, ''))) IN ('nan', 'none', 'null', '<na>')
-        """,
-    )
-    ejecutar_sql(
-        cur,
-        """
-        UPDATE dim_catalogo_agentes
-        SET tipo_agente = ''
-        WHERE LOWER(TRIM(COALESCE(tipo_agente, ''))) IN ('nan', 'none', 'null', '<na>')
-        """,
-    )
-    ejecutar_sql(
-        cur,
-        """
-        UPDATE dim_catalogo_nodos
-        SET nombre_nodo = ''
-        WHERE LOWER(TRIM(COALESCE(nombre_nodo, ''))) IN ('nan', 'none', 'null', '<na>')
-        """,
-    )
-    print(f"[CAT] 2. OK ({time.perf_counter() - t_s:.2f}s)", flush=True)
-
-    t_s = time.perf_counter()
-    print("[CAT] 3. Sincronizando nodos desde fact_precios_exante...", flush=True)
-    ejecutar_sql(
-        cur,
-        """
-        INSERT INTO dim_catalogo_nodos (codigo_nodo, pais)
-        SELECT DISTINCT
-            TRIM(codigo_nodo) AS cod,
-            CASE SUBSTR(TRIM(codigo_nodo), 1, 1)
-                WHEN '1' THEN 'GT' WHEN '2' THEN 'SV' WHEN '3' THEN 'HN'
-                WHEN '4' THEN 'NI' WHEN '5' THEN 'CR' WHEN '6' THEN 'PA'
-                ELSE 'OTRO'
-            END AS pais
-        FROM fact_precios_exante
-        WHERE codigo_nodo IS NOT NULL AND TRIM(codigo_nodo) != ''
-        ON CONFLICT (codigo_nodo) DO NOTHING
-        """,
-    )
-    print(f"[CAT] 3. OK ({time.perf_counter() - t_s:.2f}s)", flush=True)
-
-    t_s = time.perf_counter()
-    print("[CAT] 4. Sincronizando agentes desde fact_oportunidad_top y fact_contratos_tcp...", flush=True)
-    ejecutar_sql(
-        cur,
-        """
-        INSERT INTO dim_catalogo_agentes (codigo_agente, pais)
-        SELECT DISTINCT cod, pais FROM (
-            SELECT TRIM(codigo_agente) AS cod, pais
-            FROM fact_oportunidad_top
-            WHERE codigo_agente IS NOT NULL AND TRIM(codigo_agente) != ''
-            UNION
-            SELECT TRIM(codigo_agente) AS cod, pais
-            FROM fact_contratos_tcp
-            WHERE codigo_agente IS NOT NULL AND TRIM(codigo_agente) != ''
-            UNION
-            SELECT TRIM(agente_contraparte) AS cod,
-                   CASE SUBSTR(TRIM(agente_contraparte), 1, 1)
-                       WHEN '1' THEN 'GT' WHEN '2' THEN 'SV' WHEN '3' THEN 'HN'
-                       WHEN '4' THEN 'NI' WHEN '5' THEN 'CR' WHEN '6' THEN 'PA'
-                       ELSE 'OTRO'
-                   END AS pais
-            FROM fact_contratos_tcp
-            WHERE agente_contraparte IS NOT NULL AND TRIM(agente_contraparte) != ''
-        ) sub
-        WHERE cod != ''
-        ON CONFLICT (codigo_agente) DO NOTHING
-        """,
-    )
-    print(f"[CAT] 4. OK ({time.perf_counter() - t_s:.2f}s)", flush=True)
-
-    t_s = time.perf_counter()
-    print("[CAT] 5. Upsert directorio oficial MER...", flush=True)
-    filas_dir = []
-    for cod_reg, (razon_social, actividad) in DIRECTORIO_AGENTES_MER.items():
-        cod_clean = limpiar_codigo(cod_reg)
-        if cod_clean:
-            pais_reg = PREFIJO_PAIS.get(cod_clean[0], "OTRO")
-            filas_dir.append((cod_clean, pais_reg, razon_social.strip(), actividad.strip()))
-
-    if filas_dir:
-        if es_postgres(conn) and execute_values is not None:
-            execute_values(
-                cur,
-                f"""
-                INSERT INTO {ESQUEMA_PG}.dim_catalogo_agentes (codigo_agente, pais, nombre_agente, tipo_agente)
-                VALUES %s
-                ON CONFLICT (codigo_agente) DO UPDATE SET
-                    pais = COALESCE(NULLIF({ESQUEMA_PG}.dim_catalogo_agentes.pais, ''), EXCLUDED.pais),
-                    nombre_agente = CASE
-                        WHEN LOWER(TRIM(COALESCE({ESQUEMA_PG}.dim_catalogo_agentes.nombre_agente, ''))) IN ('', 'nan', 'none', 'null', '<na>')
-                        THEN EXCLUDED.nombre_agente
-                        ELSE {ESQUEMA_PG}.dim_catalogo_agentes.nombre_agente
-                    END,
-                    tipo_agente = CASE
-                        WHEN LOWER(TRIM(COALESCE({ESQUEMA_PG}.dim_catalogo_agentes.tipo_agente, ''))) IN ('', 'nan', 'none', 'null', '<na>')
-                        THEN EXCLUDED.tipo_agente
-                        ELSE {ESQUEMA_PG}.dim_catalogo_agentes.tipo_agente
-                    END
-                """,
-                filas_dir,
-                page_size=500,
+        print("[CAT] 1. Creando tablas catálogo...", flush=True)
+        ejecutar_sql(
+            cur,
+            """
+            CREATE TABLE IF NOT EXISTS dim_catalogo_nodos (
+                codigo_nodo TEXT PRIMARY KEY,
+                pais TEXT,
+                nombre_nodo TEXT DEFAULT '',
+                subestacion TEXT DEFAULT '',
+                nivel_kv TEXT DEFAULT ''
             )
-        else:
-            cur.executemany(
-                """
-                INSERT INTO dim_catalogo_agentes (codigo_agente, pais, nombre_agente, tipo_agente)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT (codigo_agente) DO UPDATE SET
-                    pais = COALESCE(NULLIF(dim_catalogo_agentes.pais, ''), excluded.pais),
-                    nombre_agente = CASE
-                        WHEN LOWER(TRIM(COALESCE(dim_catalogo_agentes.nombre_agente, ''))) IN ('', 'nan', 'none', 'null', '<na>')
-                        THEN excluded.nombre_agente
-                        ELSE dim_catalogo_agentes.nombre_agente
-                    END,
-                    tipo_agente = CASE
-                        WHEN LOWER(TRIM(COALESCE(dim_catalogo_agentes.tipo_agente, ''))) IN ('', 'nan', 'none', 'null', '<na>')
-                        THEN excluded.tipo_agente
-                        ELSE dim_catalogo_agentes.tipo_agente
-                    END
-                """,
-                filas_dir,
+            """,
+        )
+        ejecutar_sql(
+            cur,
+            """
+            CREATE TABLE IF NOT EXISTS dim_catalogo_agentes (
+                codigo_agente TEXT PRIMARY KEY,
+                pais TEXT,
+                nombre_agente TEXT DEFAULT '',
+                tipo_agente TEXT DEFAULT ''
             )
-    print(f"[CAT] 5. OK ({time.perf_counter() - t_s:.2f}s)", flush=True)
+            """,
+        )
+        ejecutar_sql(
+            cur,
+            """
+            CREATE TABLE IF NOT EXISTS dim_agentes_nacionales (
+                codigo_agente TEXT PRIMARY KEY,
+                nombre_agente TEXT,
+                activo INTEGER DEFAULT 1
+            )
+            """,
+        )
+        ejecutar_sql(
+            cur,
+            """
+            CREATE TABLE IF NOT EXISTS dim_contratos_firmes (
+                codigo_contrato_firme TEXT PRIMARY KEY,
+                agente_autorizado TEXT NOT NULL,
+                agente_contraparte TEXT DEFAULT '',
+                descripcion TEXT DEFAULT '',
+                activo INTEGER DEFAULT 1
+            )
+            """,
+        )
+        print(f"[CAT] 1. OK ({time.perf_counter() - t_cat0:.2f}s)", flush=True)
 
-    t_s = time.perf_counter()
-    print("[CAT] 6. Sincronizando dim_agentes_nacionales y commit...", flush=True)
-    ejecutar_sql(
-        cur,
-        """
-        INSERT INTO dim_agentes_nacionales (codigo_agente, nombre_agente, activo)
-        SELECT UPPER(TRIM(codigo_agente)), TRIM(COALESCE(nombre_agente, '')), 1
-        FROM dim_catalogo_agentes
-        WHERE UPPER(TRIM(COALESCE(pais, ''))) = 'HN'
-           OR UPPER(TRIM(codigo_agente)) LIKE '3%'
-        ON CONFLICT (codigo_agente) DO UPDATE SET
-            nombre_agente = CASE
-                WHEN TRIM(COALESCE(dim_agentes_nacionales.nombre_agente, '')) = ''
-                     AND TRIM(COALESCE(excluded.nombre_agente, '')) != ''
-                THEN excluded.nombre_agente
-                ELSE dim_agentes_nacionales.nombre_agente
-            END
-        """,
-    )
+        t_s = time.perf_counter()
+        print("[CAT] 2. Limpiando textos nulos...", flush=True)
+        ejecutar_sql(
+            cur,
+            """
+            UPDATE dim_catalogo_agentes
+            SET nombre_agente = ''
+            WHERE LOWER(TRIM(COALESCE(nombre_agente, ''))) IN ('nan', 'none', 'null', '<na>')
+            """,
+        )
+        ejecutar_sql(
+            cur,
+            """
+            UPDATE dim_catalogo_agentes
+            SET tipo_agente = ''
+            WHERE LOWER(TRIM(COALESCE(tipo_agente, ''))) IN ('nan', 'none', 'null', '<na>')
+            """,
+        )
+        ejecutar_sql(
+            cur,
+            """
+            UPDATE dim_catalogo_nodos
+            SET nombre_nodo = ''
+            WHERE LOWER(TRIM(COALESCE(nombre_nodo, ''))) IN ('nan', 'none', 'null', '<na>')
+            """,
+        )
+        print(f"[CAT] 2. OK ({time.perf_counter() - t_s:.2f}s)", flush=True)
 
-    conn.commit()
-    cur.close()
-    print(f"[CAT] 6. OK ({time.perf_counter() - t_s:.2f}s) | TOTAL: {time.perf_counter() - t_cat0:.2f}s", flush=True)
+        t_s = time.perf_counter()
+        print("[CAT] 3. Sincronizando nodos desde fact_precios_exante...", flush=True)
+        ejecutar_sql(
+            cur,
+            """
+            INSERT INTO dim_catalogo_nodos (codigo_nodo, pais)
+            SELECT DISTINCT
+                TRIM(codigo_nodo) AS cod,
+                CASE SUBSTR(TRIM(codigo_nodo), 1, 1)
+                    WHEN '1' THEN 'GT' WHEN '2' THEN 'SV' WHEN '3' THEN 'HN'
+                    WHEN '4' THEN 'NI' WHEN '5' THEN 'CR' WHEN '6' THEN 'PA'
+                    ELSE 'OTRO'
+                END AS pais
+            FROM fact_precios_exante
+            WHERE codigo_nodo IS NOT NULL AND TRIM(codigo_nodo) != ''
+            ON CONFLICT (codigo_nodo) DO NOTHING
+            """,
+        )
+        print(f"[CAT] 3. OK ({time.perf_counter() - t_s:.2f}s)", flush=True)
+
+        t_s = time.perf_counter()
+        print("[CAT] 4. Sincronizando agentes desde fact_oportunidad_top y fact_contratos_tcp...", flush=True)
+        ejecutar_sql(
+            cur,
+            """
+            INSERT INTO dim_catalogo_agentes (codigo_agente, pais)
+            SELECT DISTINCT cod, pais FROM (
+                SELECT TRIM(codigo_agente) AS cod, pais
+                FROM fact_oportunidad_top
+                WHERE codigo_agente IS NOT NULL AND TRIM(codigo_agente) != ''
+                UNION
+                SELECT TRIM(codigo_agente) AS cod, pais
+                FROM fact_contratos_tcp
+                WHERE codigo_agente IS NOT NULL AND TRIM(codigo_agente) != ''
+                UNION
+                SELECT TRIM(agente_contraparte) AS cod,
+                       CASE SUBSTR(TRIM(agente_contraparte), 1, 1)
+                           WHEN '1' THEN 'GT' WHEN '2' THEN 'SV' WHEN '3' THEN 'HN'
+                           WHEN '4' THEN 'NI' WHEN '5' THEN 'CR' WHEN '6' THEN 'PA'
+                           ELSE 'OTRO'
+                       END AS pais
+                FROM fact_contratos_tcp
+                WHERE agente_contraparte IS NOT NULL AND TRIM(agente_contraparte) != ''
+            ) sub
+            WHERE cod != ''
+            ON CONFLICT (codigo_agente) DO NOTHING
+            """,
+        )
+        print(f"[CAT] 4. OK ({time.perf_counter() - t_s:.2f}s)", flush=True)
+
+        t_s = time.perf_counter()
+        print("[CAT] 5. Upsert directorio oficial MER...", flush=True)
+        filas_dir = []
+        for cod_reg, (razon_social, actividad) in DIRECTORIO_AGENTES_MER.items():
+            cod_clean = limpiar_codigo(cod_reg)
+            if cod_clean:
+                pais_reg = PREFIJO_PAIS.get(cod_clean[0], "OTRO")
+                filas_dir.append((cod_clean, pais_reg, razon_social.strip(), actividad.strip()))
+
+        if filas_dir:
+            if es_postgres(conn) and execute_values is not None:
+                execute_values(
+                    cur,
+                    f"""
+                    INSERT INTO {ESQUEMA_PG}.dim_catalogo_agentes (codigo_agente, pais, nombre_agente, tipo_agente)
+                    VALUES %s
+                    ON CONFLICT (codigo_agente) DO UPDATE SET
+                        pais = COALESCE(NULLIF({ESQUEMA_PG}.dim_catalogo_agentes.pais, ''), EXCLUDED.pais),
+                        nombre_agente = CASE
+                            WHEN LOWER(TRIM(COALESCE({ESQUEMA_PG}.dim_catalogo_agentes.nombre_agente, ''))) IN ('', 'nan', 'none', 'null', '<na>')
+                            THEN EXCLUDED.nombre_agente
+                            ELSE {ESQUEMA_PG}.dim_catalogo_agentes.nombre_agente
+                        END,
+                        tipo_agente = CASE
+                            WHEN LOWER(TRIM(COALESCE({ESQUEMA_PG}.dim_catalogo_agentes.tipo_agente, ''))) IN ('', 'nan', 'none', 'null', '<na>')
+                            THEN EXCLUDED.tipo_agente
+                            ELSE {ESQUEMA_PG}.dim_catalogo_agentes.tipo_agente
+                        END
+                    """,
+                    filas_dir,
+                    page_size=500,
+                )
+            else:
+                cur.executemany(
+                    """
+                    INSERT INTO dim_catalogo_agentes (codigo_agente, pais, nombre_agente, tipo_agente)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT (codigo_agente) DO UPDATE SET
+                        pais = COALESCE(NULLIF(dim_catalogo_agentes.pais, ''), excluded.pais),
+                        nombre_agente = CASE
+                            WHEN LOWER(TRIM(COALESCE(dim_catalogo_agentes.nombre_agente, ''))) IN ('', 'nan', 'none', 'null', '<na>')
+                            THEN excluded.nombre_agente
+                            ELSE dim_catalogo_agentes.nombre_agente
+                        END,
+                        tipo_agente = CASE
+                            WHEN LOWER(TRIM(COALESCE(dim_catalogo_agentes.tipo_agente, ''))) IN ('', 'nan', 'none', 'null', '<na>')
+                            THEN excluded.tipo_agente
+                            ELSE dim_catalogo_agentes.tipo_agente
+                        END
+                    """,
+                    filas_dir,
+                )
+        print(f"[CAT] 5. OK ({time.perf_counter() - t_s:.2f}s)", flush=True)
+
+        t_s = time.perf_counter()
+        print("[CAT] 6. Sincronizando dim_agentes_nacionales y commit...", flush=True)
+        ejecutar_sql(
+            cur,
+            """
+            INSERT INTO dim_agentes_nacionales (codigo_agente, nombre_agente, activo)
+            SELECT UPPER(TRIM(codigo_agente)), TRIM(COALESCE(nombre_agente, '')), 1
+            FROM dim_catalogo_agentes
+            WHERE UPPER(TRIM(COALESCE(pais, ''))) = 'HN'
+               OR UPPER(TRIM(codigo_agente)) LIKE '3%'
+            ON CONFLICT (codigo_agente) DO UPDATE SET
+                nombre_agente = CASE
+                    WHEN TRIM(COALESCE(dim_agentes_nacionales.nombre_agente, '')) = ''
+                         AND TRIM(COALESCE(excluded.nombre_agente, '')) != ''
+                    THEN excluded.nombre_agente
+                    ELSE dim_agentes_nacionales.nombre_agente
+                END
+            """,
+        )
+
+        conn.commit()
+        print(f"[CAT] 6. OK ({time.perf_counter() - t_s:.2f}s) | TOTAL: {time.perf_counter() - t_cat0:.2f}s", flush=True)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        cur.close()
 
 
 @st.cache_resource
@@ -1051,7 +1077,7 @@ def preparar_entorno_bd():
         inicializar_y_sincronizar_catalogo(c)
         return es_postgres(c)
     finally:
-        c.close()
+        _cerrar_conexion_segura(c)
 
 
 # ==========================================
@@ -1077,7 +1103,7 @@ def cargar_metadatos_fechas():
     except Exception:
         return False, None, None, []
     finally:
-        c.close()
+        _cerrar_conexion_segura(c)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -1096,7 +1122,7 @@ def cargar_mapa_etiquetas_nodos():
     except Exception:
         return {}
     finally:
-        c.close()
+        _cerrar_conexion_segura(c)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -1117,7 +1143,7 @@ def cargar_diccionario_agentes_cache():
     except Exception:
         return mapa
     finally:
-        c.close()
+        _cerrar_conexion_segura(c)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -1217,7 +1243,7 @@ def cargar_datos_indicadores_y_precios(f_ini, f_fin, pais_cod):
     except Exception:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), "No fue posible consultar los indicadores del periodo seleccionado."
     finally:
-        c.close()
+        _cerrar_conexion_segura(c)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -1238,7 +1264,7 @@ def cargar_pares_tcp():
     except Exception:
         return pd.DataFrame()
     finally:
-        c.close()
+        _cerrar_conexion_segura(c)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -1259,73 +1285,43 @@ def cargar_agentes_nacionales_activos():
     except Exception:
         return []
     finally:
-        c.close()
+        _cerrar_conexion_segura(c)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
 def cargar_datos_diarios_agente_cache(fecha_op, ag_cod):
     c = obtener_conexion()
     try:
-        try:
-            c.rollback()
-        except Exception:
-            pass
         asegurar_esquema(c)
         precios_of = _obtener_precios_contratos_desde_ofertas(c, fecha_inicio=fecha_op, fecha_fin=fecha_op)
         datos = construir_datos_diarios_agente(c, fecha_op, ag_cod, precios_contratos=precios_of)
         return _cruzar_precios_en_datos(datos, precios_of)
-    except Exception:
-        try:
-            c.rollback()
-        except Exception:
-            pass
-        raise
     finally:
-        c.close()
+        _cerrar_conexion_segura(c)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
 def cargar_datos_mensuales_agente_cache(anio_op, mes_op, ag_cod):
     c = obtener_conexion()
     try:
-        try:
-            c.rollback()
-        except Exception:
-            pass
         asegurar_esquema(c)
         datos = construir_datos_mensuales_agente(c, int(anio_op), int(mes_op), ag_cod)
         precios_of = _obtener_precios_contratos_desde_ofertas(c)
         return _cruzar_precios_en_datos(datos, precios_of)
-    except Exception:
-        try:
-            c.rollback()
-        except Exception:
-            pass
-        raise
     finally:
-        c.close()
+        _cerrar_conexion_segura(c)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
 def cargar_datos_mensuales_todos_agentes_cache(anio_op, mes_op, agentes_tuple, pais_pref):
     c = obtener_conexion()
     try:
-        try:
-            c.rollback()
-        except Exception:
-            pass
         asegurar_esquema(c)
         return construir_datos_mensuales_todos_agentes(
             c, int(anio_op), int(mes_op), agentes=list(agentes_tuple) if agentes_tuple else None, pais_prefijo=pais_pref
         )
-    except Exception:
-        try:
-            c.rollback()
-        except Exception:
-            pass
-        raise
     finally:
-        c.close()
+        _cerrar_conexion_segura(c)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -1335,7 +1331,7 @@ def cargar_df_mensual_cnd_cache(anio_cnd, mes_num_cnd, ag_nac_sel, cp_sel, tipo_
         asegurar_esquema(c)
         return construir_df_mensual_cnd(c, int(anio_cnd), int(mes_num_cnd), ag_nac_sel, cp_sel, tipo_tr_cnd)
     finally:
-        c.close()
+        _cerrar_conexion_segura(c)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -1345,7 +1341,7 @@ def cargar_df_anual_mer_cache(anio_sel, pais_cod, mes_hasta):
         asegurar_esquema(c)
         return construir_df_anual_mer(c, int(anio_sel), pais_cod, mes_hasta=int(mes_hasta))
     finally:
-        c.close()
+        _cerrar_conexion_segura(c)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -1358,7 +1354,7 @@ def cargar_tablas_horarias_cache(f_ini, f_fin, pais_cod):
         df_top_ag = construir_df_top_agente_hora(c, f_ini, f_fin, pais_cod)
         return df_bal, df_tcp_ag, df_top_ag
     finally:
-        c.close()
+        _cerrar_conexion_segura(c)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -1405,7 +1401,7 @@ def cargar_auditoria_cache():
     except Exception:
         return pd.DataFrame(), pd.DataFrame()
     finally:
-        c.close()
+        _cerrar_conexion_segura(c)
 
 
 def renderizar_modulo_declaraciones_contratos(mapa_agentes_dict):
@@ -1526,7 +1522,7 @@ def renderizar_modulo_declaraciones_contratos(mapa_agentes_dict):
                 hallazgos_previos=hall_p,
             )
         finally:
-            c_val.close()
+            _cerrar_conexion_segura(c_val)
 
         n_err = int((df_hallazgos["severidad"] == "ERROR").sum()) if not df_hallazgos.empty else 0
         n_adv = int((df_hallazgos["severidad"] == "ADVERTENCIA").sum()) if not df_hallazgos.empty else 0
@@ -1583,7 +1579,7 @@ def renderizar_modulo_declaraciones_contratos(mapa_agentes_dict):
                         total_advertencias=n_adv,
                     )
                 finally:
-                    c_save.close()
+                    _cerrar_conexion_segura(c_save)
 
                 st.session_state["uploader_decl_key"] += 1
                 st.success(
@@ -1602,7 +1598,7 @@ def renderizar_modulo_declaraciones_contratos(mapa_agentes_dict):
         df_envios = obtener_envios_fecha(c_hist, fecha_decl_iso, None if es_admin else agente_decl_sel)
         df_cons = obtener_detalle_consolidado_fecha(c_hist, fecha_decl_iso) if es_admin else pd.DataFrame()
     finally:
-        c_hist.close()
+        _cerrar_conexion_segura(c_hist)
 
     if not df_envios.empty:
         if not es_admin:
@@ -1925,10 +1921,6 @@ with tab_reportes:
                         tmp_pdf_d = tf_d.name
                     c_d_pdf = obtener_conexion()
                     try:
-                        try:
-                            c_d_pdf.rollback()
-                        except Exception:
-                            pass
                         asegurar_esquema(c_d_pdf)
                         precios_d_pdf = _obtener_precios_contratos_desde_ofertas(
                             c_d_pdf, fecha_inicio=fecha_diario_sel, fecha_fin=fecha_diario_sel
@@ -1942,7 +1934,7 @@ with tab_reportes:
                             precios_contratos=precios_d_pdf,
                         )
                     finally:
-                        c_d_pdf.close()
+                        _cerrar_conexion_segura(c_d_pdf)
 
                     bytes_d = leer_y_borrar_temporal(ruta_pdf_d)
                     if os.path.exists(tmp_pdf_d):
@@ -1969,31 +1961,34 @@ with tab_reportes:
                     )
 
             if ag_diario_sel:
-                datos_diario_prev = cargar_datos_diarios_agente_cache(fecha_diario_sel, ag_diario_sel)
-                df_d_prev = datos_diario_prev["df_resumen"].copy()
-                if not df_d_prev.empty:
-                    fila_tot_d = {"Hora": "TOTAL"}
-                    for col_d in df_d_prev.columns:
-                        if col_d == "Hora":
-                            continue
-                        if "(US$/MWh)" in col_d:
-                            col_mwh_ref = col_d.replace("(US$/MWh)", "(MWh)")
-                            tot_m = df_d_prev[col_mwh_ref].sum() if col_mwh_ref in df_d_prev.columns else 0.0
-                            fila_tot_d[col_d] = (
-                                float((df_d_prev[col_d] * df_d_prev[col_mwh_ref]).sum() / tot_m)
-                                if tot_m > 1e-9
-                                else 0.0
-                            )
-                        else:
-                            fila_tot_d[col_d] = float(df_d_prev[col_d].sum())
-                    df_d_prev = pd.concat([df_d_prev, pd.DataFrame([fila_tot_d])], ignore_index=True)
+                try:
+                    datos_diario_prev = cargar_datos_diarios_agente_cache(fecha_diario_sel, ag_diario_sel)
+                    df_d_prev = datos_diario_prev["df_resumen"].copy()
+                    if not df_d_prev.empty:
+                        fila_tot_d = {"Hora": "TOTAL"}
+                        for col_d in df_d_prev.columns:
+                            if col_d == "Hora":
+                                continue
+                            if "(US$/MWh)" in col_d:
+                                col_mwh_ref = col_d.replace("(US$/MWh)", "(MWh)")
+                                tot_m = df_d_prev[col_mwh_ref].sum() if col_mwh_ref in df_d_prev.columns else 0.0
+                                fila_tot_d[col_d] = (
+                                    float((df_d_prev[col_d] * df_d_prev[col_mwh_ref]).sum() / tot_m)
+                                    if tot_m > 1e-9
+                                    else 0.0
+                                )
+                            else:
+                                fila_tot_d[col_d] = float(df_d_prev[col_d].sum())
+                        df_d_prev = pd.concat([df_d_prev, pd.DataFrame([fila_tot_d])], ignore_index=True)
 
-                    st.dataframe(
-                        df_d_prev.style.format(_formato_preview_3dec_mwh(df_d_prev, "Hora")),
-                        width="stretch",
-                        hide_index=True,
-                        height=310,
-                    )
+                        st.dataframe(
+                            df_d_prev.style.format(_formato_preview_3dec_mwh(df_d_prev, "Hora")),
+                            width="stretch",
+                            hide_index=True,
+                            height=310,
+                        )
+                except Exception:
+                    st.warning("No fue posible cargar la vista previa diaria del agente seleccionado.")
             else:
                 st.info("No hay agentes con registros para el país seleccionado.")
 
@@ -2270,7 +2265,7 @@ with tab_reportes:
                             horas_disponibles=horas_disp_2_m_ag,
                         )
                     finally:
-                        c_save_pot.close()
+                        _cerrar_conexion_segura(c_save_pot)
                     cargar_potencia_manual_cache.clear()
                     st.session_state["_forzar_man_m"] = (val1_g, val2_g)
                     st.session_state["_msg_pot_guardado"] = (
@@ -2311,10 +2306,6 @@ with tab_reportes:
                 ):
                     c_m_pdf = obtener_conexion()
                     try:
-                        try:
-                            c_m_pdf.rollback()
-                        except Exception:
-                            pass
                         asegurar_esquema(c_m_pdf)
                         if usar_manual_m_ag:
                             guardar_potencia_manual_agente(
@@ -2355,7 +2346,7 @@ with tab_reportes:
                             monto_manual_2=monto_man_2_m_eff,
                         )
                     finally:
-                        c_m_pdf.close()
+                        _cerrar_conexion_segura(c_m_pdf)
 
                     bytes_m = leer_y_borrar_temporal(ruta_pdf_m)
                     if bytes_m:
@@ -2377,60 +2368,63 @@ with tab_reportes:
                     )
 
             if ag_mensual_sel:
-                datos_mensual_prev = cargar_datos_mensuales_agente_cache(anio_m_ag, mes_m_ag, ag_mensual_sel)
-                df_m_prev = datos_mensual_prev["df_resumen"].copy()
-                if not df_m_prev.empty:
-                    fila_tot_m = {"Fecha": "TOTAL"}
-                    for col_m in df_m_prev.columns:
-                        if col_m == "Fecha":
-                            continue
-                        if "(US$/MWh)" in col_m or "[US$/MWh]" in col_m:
-                            col_mwh_ref = col_m.replace("(US$/MWh)", "(MWh)").replace("[US$/MWh]", "[MWh]")
-                            tot_m_ref = df_m_prev[col_mwh_ref].sum() if col_mwh_ref in df_m_prev.columns else 0.0
-                            fila_tot_m[col_m] = (
-                                float((df_m_prev[col_m] * df_m_prev[col_mwh_ref]).sum() / tot_m_ref)
-                                if tot_m_ref > 1e-9
-                                else 0.0
-                            )
-                        else:
-                            fila_tot_m[col_m] = float(df_m_prev[col_m].sum())
+                try:
+                    datos_mensual_prev = cargar_datos_mensuales_agente_cache(anio_m_ag, mes_m_ag, ag_mensual_sel)
+                    df_m_prev = datos_mensual_prev["df_resumen"].copy()
+                    if not df_m_prev.empty:
+                        fila_tot_m = {"Fecha": "TOTAL"}
+                        for col_m in df_m_prev.columns:
+                            if col_m == "Fecha":
+                                continue
+                            if "(US$/MWh)" in col_m or "[US$/MWh]" in col_m:
+                                col_mwh_ref = col_m.replace("(US$/MWh)", "(MWh)").replace("[US$/MWh]", "[MWh]")
+                                tot_m_ref = df_m_prev[col_mwh_ref].sum() if col_mwh_ref in df_m_prev.columns else 0.0
+                                fila_tot_m[col_m] = (
+                                    float((df_m_prev[col_m] * df_m_prev[col_mwh_ref]).sum() / tot_m_ref)
+                                    if tot_m_ref > 1e-9
+                                    else 0.0
+                                )
+                            else:
+                                fila_tot_m[col_m] = float(df_m_prev[col_m].sum())
 
-                    filas_pot_m = _construir_filas_cargo_potencia_6gpanam(
-                        columnas=df_m_prev.columns.tolist(),
-                        col_etiqueta="Fecha",
-                        mw_base_1=mw_base_1_m_ag,
-                        horas_disponibles_1=horas_disp_1_m_ag,
-                        punto_medida_1=pto_medida_1_m_ag,
-                        mw_base_2=mw_base_2_m_ag,
-                        horas_disponibles_2=horas_disp_2_m_ag,
-                        punto_medida_2=pto_medida_2_m_ag,
-                        horas_totales_mes=horas_tot_m_ag,
-                        prefijo_agente=None,
-                        monto_manual_1=monto_man_1_m_eff,
-                        monto_manual_2=monto_man_2_m_eff,
-                    )
-
-                    df_m_prev = pd.concat(
-                        [df_m_prev, pd.DataFrame([fila_tot_m]), pd.DataFrame(filas_pot_m)],
-                        ignore_index=True,
-                    )
-
-                    fmt_dict_m = {
-                        col_m: (
-                            (lambda v: v if isinstance(v, str) else ("" if v is None or pd.isna(v) or v == "" else f"{float(v):,.3f}"))
-                            if ("(MWh)" in col_m or "[MWh]" in col_m)
-                            else (lambda v: v if isinstance(v, str) else ("" if v is None or pd.isna(v) or v == "" else f"{float(v):,.2f}"))
+                        filas_pot_m = _construir_filas_cargo_potencia_6gpanam(
+                            columnas=df_m_prev.columns.tolist(),
+                            col_etiqueta="Fecha",
+                            mw_base_1=mw_base_1_m_ag,
+                            horas_disponibles_1=horas_disp_1_m_ag,
+                            punto_medida_1=pto_medida_1_m_ag,
+                            mw_base_2=mw_base_2_m_ag,
+                            horas_disponibles_2=horas_disp_2_m_ag,
+                            punto_medida_2=pto_medida_2_m_ag,
+                            horas_totales_mes=horas_tot_m_ag,
+                            prefijo_agente=None,
+                            monto_manual_1=monto_man_1_m_eff,
+                            monto_manual_2=monto_man_2_m_eff,
                         )
-                        for col_m in df_m_prev.columns
-                        if col_m != "Fecha"
-                    }
 
-                    st.dataframe(
-                        df_m_prev.style.format(fmt_dict_m),
-                        width="stretch",
-                        hide_index=True,
-                        height=340,
-                    )
+                        df_m_prev = pd.concat(
+                            [df_m_prev, pd.DataFrame([fila_tot_m]), pd.DataFrame(filas_pot_m)],
+                            ignore_index=True,
+                        )
+
+                        fmt_dict_m = {
+                            col_m: (
+                                (lambda v: v if isinstance(v, str) else ("" if v is None or pd.isna(v) or v == "" else f"{float(v):,.3f}"))
+                                if ("(MWh)" in col_m or "[MWh]" in col_m)
+                                else (lambda v: v if isinstance(v, str) else ("" if v is None or pd.isna(v) or v == "" else f"{float(v):,.2f}"))
+                            )
+                            for col_m in df_m_prev.columns
+                            if col_m != "Fecha"
+                        }
+
+                        st.dataframe(
+                            df_m_prev.style.format(fmt_dict_m),
+                            width="stretch",
+                            hide_index=True,
+                            height=340,
+                        )
+                except Exception:
+                    st.warning("No fue posible cargar la vista previa mensual del agente seleccionado.")
             else:
                 st.info("No hay agentes con registros para el país seleccionado.")
 
@@ -2678,7 +2672,7 @@ with tab_reportes:
                             horas_disponibles=horas_disp_2_t_ag,
                         )
                     finally:
-                        c_save_pot_t.close()
+                        _cerrar_conexion_segura(c_save_pot_t)
                     cargar_potencia_manual_cache.clear()
                     st.session_state["_forzar_man_t"] = (val1_tg, val2_tg)
                     st.session_state["_msg_pot_t_guardado"] = (
@@ -2720,10 +2714,6 @@ with tab_reportes:
                     ags_a_generar = st.session_state.get("todos_ag_lista", default_ags_cons)
                     c_ta_pdf = obtener_conexion()
                     try:
-                        try:
-                            c_ta_pdf.rollback()
-                        except Exception:
-                            pass
                         asegurar_esquema(c_ta_pdf)
                         if usar_manual_t_ag:
                             guardar_potencia_manual_agente(
@@ -2764,7 +2754,7 @@ with tab_reportes:
                             monto_manual_2=monto_man_2_t_eff,
                         )
                     finally:
-                        c_ta_pdf.close()
+                        _cerrar_conexion_segura(c_ta_pdf)
 
                     bytes_ta = leer_y_borrar_temporal(ruta_pdf_ta)
                     if bytes_ta:
@@ -2796,62 +2786,65 @@ with tab_reportes:
             )
 
             if ags_cons_sel:
-                datos_todos_prev = cargar_datos_mensuales_todos_agentes_cache(
-                    anio_t_ag, mes_t_ag, tuple(sorted(ags_cons_sel)), "3"
-                )
-                df_t_prev = datos_todos_prev["df_resumen"].copy()
-                if not df_t_prev.empty:
-                    fila_tot_t = {"Fecha": "TOTAL"}
-                    for col_t in df_t_prev.columns:
-                        if col_t == "Fecha":
-                            continue
-                        if "(US$/MWh)" in col_t or "[US$/MWh]" in col_t:
-                            col_mwh_ref = col_t.replace("(US$/MWh)", "(MWh)").replace("[US$/MWh]", "[MWh]")
-                            tot_m_ref = df_t_prev[col_mwh_ref].sum() if col_mwh_ref in df_t_prev.columns else 0.0
-                            fila_tot_t[col_t] = (
-                                float((df_t_prev[col_t] * df_t_prev[col_mwh_ref]).sum() / tot_m_ref)
-                                if tot_m_ref > 1e-9
-                                else 0.0
-                            )
-                        else:
-                            fila_tot_t[col_t] = float(df_t_prev[col_t].sum())
-
-                    filas_pot_t = _construir_filas_cargo_potencia_6gpanam(
-                        columnas=df_t_prev.columns.tolist(),
-                        col_etiqueta="Fecha",
-                        mw_base_1=mw_base_1_t_ag,
-                        horas_disponibles_1=horas_disp_1_t_ag,
-                        punto_medida_1=pto_medida_1_t_ag,
-                        mw_base_2=mw_base_2_t_ag,
-                        horas_disponibles_2=horas_disp_2_t_ag,
-                        punto_medida_2=pto_medida_2_t_ag,
-                        horas_totales_mes=horas_tot_t_ag,
-                        prefijo_agente="3DENEE" if "3DENEE" in [limpiar_codigo(a).upper() for a in ags_cons_sel] else None,
-                        monto_manual_1=monto_man_1_t_eff,
-                        monto_manual_2=monto_man_2_t_eff,
+                try:
+                    datos_todos_prev = cargar_datos_mensuales_todos_agentes_cache(
+                        anio_t_ag, mes_t_ag, tuple(sorted(ags_cons_sel)), "3"
                     )
+                    df_t_prev = datos_todos_prev["df_resumen"].copy()
+                    if not df_t_prev.empty:
+                        fila_tot_t = {"Fecha": "TOTAL"}
+                        for col_t in df_t_prev.columns:
+                            if col_t == "Fecha":
+                                continue
+                            if "(US$/MWh)" in col_t or "[US$/MWh]" in col_t:
+                                col_mwh_ref = col_t.replace("(US$/MWh)", "(MWh)").replace("[US$/MWh]", "[MWh]")
+                                tot_m_ref = df_t_prev[col_mwh_ref].sum() if col_mwh_ref in df_t_prev.columns else 0.0
+                                fila_tot_t[col_t] = (
+                                    float((df_t_prev[col_t] * df_t_prev[col_mwh_ref]).sum() / tot_m_ref)
+                                    if tot_m_ref > 1e-9
+                                    else 0.0
+                                )
+                            else:
+                                fila_tot_t[col_t] = float(df_t_prev[col_t].sum())
 
-                    df_t_prev = pd.concat(
-                        [df_t_prev, pd.DataFrame([fila_tot_t]), pd.DataFrame(filas_pot_t)],
-                        ignore_index=True,
-                    )
-
-                    fmt_dict_t = {
-                        col_t: (
-                            (lambda v: v if isinstance(v, str) else ("" if v is None or pd.isna(v) or v == "" else f"{float(v):,.3f}"))
-                            if ("(MWh)" in col_t or "[MWh]" in col_t)
-                            else (lambda v: v if isinstance(v, str) else ("" if v is None or pd.isna(v) or v == "" else f"{float(v):,.2f}"))
+                        filas_pot_t = _construir_filas_cargo_potencia_6gpanam(
+                            columnas=df_t_prev.columns.tolist(),
+                            col_etiqueta="Fecha",
+                            mw_base_1=mw_base_1_t_ag,
+                            horas_disponibles_1=horas_disp_1_t_ag,
+                            punto_medida_1=pto_medida_1_t_ag,
+                            mw_base_2=mw_base_2_t_ag,
+                            horas_disponibles_2=horas_disp_2_t_ag,
+                            punto_medida_2=pto_medida_2_t_ag,
+                            horas_totales_mes=horas_tot_t_ag,
+                            prefijo_agente="3DENEE" if "3DENEE" in [limpiar_codigo(a).upper() for a in ags_cons_sel] else None,
+                            monto_manual_1=monto_man_1_t_eff,
+                            monto_manual_2=monto_man_2_t_eff,
                         )
-                        for col_t in df_t_prev.columns
-                        if col_t != "Fecha"
-                    }
 
-                    st.dataframe(
-                        df_t_prev.style.format(fmt_dict_t),
-                        width="stretch",
-                        hide_index=True,
-                        height=340,
-                    )
+                        df_t_prev = pd.concat(
+                            [df_t_prev, pd.DataFrame([fila_tot_t]), pd.DataFrame(filas_pot_t)],
+                            ignore_index=True,
+                        )
+
+                        fmt_dict_t = {
+                            col_t: (
+                                (lambda v: v if isinstance(v, str) else ("" if v is None or pd.isna(v) or v == "" else f"{float(v):,.3f}"))
+                                if ("(MWh)" in col_t or "[MWh]" in col_t)
+                                else (lambda v: v if isinstance(v, str) else ("" if v is None or pd.isna(v) or v == "" else f"{float(v):,.2f}"))
+                            )
+                            for col_t in df_t_prev.columns
+                            if col_t != "Fecha"
+                        }
+
+                        st.dataframe(
+                            df_t_prev.style.format(fmt_dict_t),
+                            width="stretch",
+                            hide_index=True,
+                            height=340,
+                        )
+                except Exception:
+                    st.warning("No fue posible cargar la vista previa consolidada de agentes nacionales.")
 
         st.divider()
 
@@ -2940,9 +2933,12 @@ with tab_reportes:
                     key="txt_elaborado_por_cnd",
                 )
 
-            df_preview_cnd = cargar_df_mensual_cnd_cache(
-                anio_cnd, mes_num_cnd, ag_nac_sel, cp_sel, tipo_tr_cnd
-            )
+            try:
+                df_preview_cnd = cargar_df_mensual_cnd_cache(
+                    anio_cnd, mes_num_cnd, ag_nac_sel, cp_sel, tipo_tr_cnd
+                )
+            except Exception:
+                df_preview_cnd = pd.DataFrame(columns=["Fecha", "CF_MWh", "CNFFF_MWh", "Total_MWh"])
 
             col_prev_tbl, col_prev_acc = st.columns([2.3, 1])
             with col_prev_tbl:
@@ -2993,7 +2989,7 @@ with tab_reportes:
                             elaborado_por=elaborado_por_pdf,
                         )
                     finally:
-                        c_pdf.close()
+                        _cerrar_conexion_segura(c_pdf)
 
                     bytes_cnd = leer_y_borrar_temporal(ruta_pdf)
                     if bytes_cnd:
@@ -3080,7 +3076,7 @@ with tab_reportes:
                         ruta_logo="logo_cnd.png",
                     )
                 finally:
-                    c_an.close()
+                    _cerrar_conexion_segura(c_an)
 
                 bytes_an = leer_y_borrar_temporal(ruta_pdf_an)
                 if bytes_an:
@@ -3101,7 +3097,11 @@ with tab_reportes:
                     args=("pdf_anual_bytes", "pdf_anual_nombre"),
                 )
 
-        df_anual_prev = cargar_df_anual_mer_cache(anio_sel_cnd, pais_cod, mes_hasta_cnd)
+        try:
+            df_anual_prev = cargar_df_anual_mer_cache(anio_sel_cnd, pais_cod, mes_hasta_cnd)
+        except Exception:
+            df_anual_prev = pd.DataFrame()
+
         if not df_anual_prev.empty:
             df_anual_show = df_anual_prev[[
                 "Fecha",
@@ -3150,30 +3150,36 @@ with tab_reportes:
         # TABLA 1: BALANCE HORARIO DE RETIROS E INYECCIONES (3 DECIMALES)
         # ==========================================
         st.subheader(f"📋 Balance Horario de Transacciones ({pais_cod or 'REGIONAL MER'})")
-        df_bal_web, df_tcp_ag, df_top_ag = cargar_tablas_horarias_cache(f_ini, f_fin, pais_cod)
+        try:
+            df_bal_web, df_tcp_ag, df_top_ag = cargar_tablas_horarias_cache(f_ini, f_fin, pais_cod)
+        except Exception:
+            df_bal_web = pd.DataFrame(columns=["fecha", "hora", "ret_contratos", "ret_oportunidad", "iny_contratos", "iny_oportunidad"])
+            df_tcp_ag = pd.DataFrame()
+            df_top_ag = pd.DataFrame()
 
         df_tabla_web = pd.DataFrame({
-            "FECHA": df_bal_web["fecha"].apply(formatear_fecha_corta_es),
-            "HORA": df_bal_web["hora"] + ":00",
-            "RETIROS CONTRATOS (MWh)": df_bal_web["ret_contratos"],
-            "RETIROS OPORTUNIDAD (MWh)": df_bal_web["ret_oportunidad"],
-            "TOTAL COMPRAS (MWh)": df_bal_web["ret_contratos"] + df_bal_web["ret_oportunidad"],
-            "INYECCIONES CONTRATOS (MWh)": df_bal_web["iny_contratos"],
-            "INYECCIONES OPORTUNIDAD (MWh)": df_bal_web["iny_oportunidad"],
-            "TOTAL VENTAS (MWh)": df_bal_web["iny_contratos"] + df_bal_web["iny_oportunidad"],
+            "FECHA": df_bal_web["fecha"].apply(formatear_fecha_corta_es) if not df_bal_web.empty else [],
+            "HORA": (df_bal_web["hora"] + ":00") if not df_bal_web.empty else [],
+            "RETIROS CONTRATOS (MWh)": df_bal_web["ret_contratos"] if not df_bal_web.empty else [],
+            "RETIROS OPORTUNIDAD (MWh)": df_bal_web["ret_oportunidad"] if not df_bal_web.empty else [],
+            "TOTAL COMPRAS (MWh)": (df_bal_web["ret_contratos"] + df_bal_web["ret_oportunidad"]) if not df_bal_web.empty else [],
+            "INYECCIONES CONTRATOS (MWh)": df_bal_web["iny_contratos"] if not df_bal_web.empty else [],
+            "INYECCIONES OPORTUNIDAD (MWh)": df_bal_web["iny_oportunidad"] if not df_bal_web.empty else [],
+            "TOTAL VENTAS (MWh)": (df_bal_web["iny_contratos"] + df_bal_web["iny_oportunidad"]) if not df_bal_web.empty else [],
         })
 
-        fila_tot_web = pd.DataFrame([{
-            "FECHA": "TOTAL",
-            "HORA": "",
-            "RETIROS CONTRATOS (MWh)": df_tabla_web["RETIROS CONTRATOS (MWh)"].sum(),
-            "RETIROS OPORTUNIDAD (MWh)": df_tabla_web["RETIROS OPORTUNIDAD (MWh)"].sum(),
-            "TOTAL COMPRAS (MWh)": df_tabla_web["TOTAL COMPRAS (MWh)"].sum(),
-            "INYECCIONES CONTRATOS (MWh)": df_tabla_web["INYECCIONES CONTRATOS (MWh)"].sum(),
-            "INYECCIONES OPORTUNIDAD (MWh)": df_tabla_web["INYECCIONES OPORTUNIDAD (MWh)"].sum(),
-            "TOTAL VENTAS (MWh)": df_tabla_web["TOTAL VENTAS (MWh)"].sum(),
-        }])
-        df_tabla_web = pd.concat([df_tabla_web, fila_tot_web], ignore_index=True)
+        if not df_tabla_web.empty:
+            fila_tot_web = pd.DataFrame([{
+                "FECHA": "TOTAL",
+                "HORA": "",
+                "RETIROS CONTRATOS (MWh)": df_tabla_web["RETIROS CONTRATOS (MWh)"].sum(),
+                "RETIROS OPORTUNIDAD (MWh)": df_tabla_web["RETIROS OPORTUNIDAD (MWh)"].sum(),
+                "TOTAL COMPRAS (MWh)": df_tabla_web["TOTAL COMPRAS (MWh)"].sum(),
+                "INYECCIONES CONTRATOS (MWh)": df_tabla_web["INYECCIONES CONTRATOS (MWh)"].sum(),
+                "INYECCIONES OPORTUNIDAD (MWh)": df_tabla_web["INYECCIONES OPORTUNIDAD (MWh)"].sum(),
+                "TOTAL VENTAS (MWh)": df_tabla_web["TOTAL VENTAS (MWh)"].sum(),
+            }])
+            df_tabla_web = pd.concat([df_tabla_web, fila_tot_web], ignore_index=True)
 
         cols_mwh = [c for c in df_tabla_web.columns if "(MWh)" in c]
         st.dataframe(
@@ -3196,7 +3202,7 @@ with tab_reportes:
                         ruta_logo="logo_cnd.png",
                     )
                 finally:
-                    c_cv.close()
+                    _cerrar_conexion_segura(c_cv)
 
                 bytes_cv = leer_y_borrar_temporal(ruta_pdf_cv)
                 if bytes_cv:
@@ -3470,7 +3476,7 @@ with tab_catalogo:
             q_nodos += " ORDER BY codigo_nodo"
             df_nodos_cat = ejecutar_consulta_df(q_nodos, c_cat_n, params=p_nodos)
         finally:
-            c_cat_n.close()
+            _cerrar_conexion_segura(c_cat_n)
 
         for col_n in ("nombre_nodo", "subestacion", "nivel_kv"):
             if col_n in df_nodos_cat.columns:
@@ -3494,26 +3500,28 @@ with tab_catalogo:
 
             if st.button("💾 Guardar Cambios en Nodos", type="primary"):
                 c_save_n = obtener_conexion()
-                asegurar_esquema(c_save_n)
-                cur = c_save_n.cursor()
-                for _, row in edited_nodos.iterrows():
-                    ejecutar_sql(
-                        cur,
-                        """
-                        UPDATE dim_catalogo_nodos
-                        SET nombre_nodo = ?, subestacion = ?, nivel_kv = ?
-                        WHERE codigo_nodo = ?
-                        """,
-                        (
-                            limpiar_texto_catalogo(row["nombre_nodo"]),
-                            limpiar_texto_catalogo(row["subestacion"]),
-                            limpiar_texto_catalogo(row["nivel_kv"]),
-                            row["codigo_nodo"],
-                        ),
-                    )
-                c_save_n.commit()
-                cur.close()
-                c_save_n.close()
+                try:
+                    asegurar_esquema(c_save_n)
+                    cur = c_save_n.cursor()
+                    for _, row in edited_nodos.iterrows():
+                        ejecutar_sql(
+                            cur,
+                            """
+                            UPDATE dim_catalogo_nodos
+                            SET nombre_nodo = ?, subestacion = ?, nivel_kv = ?
+                            WHERE codigo_nodo = ?
+                            """,
+                            (
+                                limpiar_texto_catalogo(row["nombre_nodo"]),
+                                limpiar_texto_catalogo(row["subestacion"]),
+                                limpiar_texto_catalogo(row["nivel_kv"]),
+                                row["codigo_nodo"],
+                            ),
+                        )
+                    c_save_n.commit()
+                    cur.close()
+                finally:
+                    _cerrar_conexion_segura(c_save_n)
                 st.cache_data.clear()
                 st.success("✅ Catálogo de nodos actualizado correctamente.")
                 st.rerun()
@@ -3529,7 +3537,7 @@ with tab_catalogo:
                 c_cat_a,
             )
         finally:
-            c_cat_a.close()
+            _cerrar_conexion_segura(c_cat_a)
 
         for col_a in ("nombre_agente", "tipo_agente"):
             if col_a in df_agentes_cat.columns:
@@ -3552,25 +3560,27 @@ with tab_catalogo:
 
             if st.button("💾 Guardar Cambios en Agentes", type="primary"):
                 c_save_a = obtener_conexion()
-                asegurar_esquema(c_save_a)
-                cur = c_save_a.cursor()
-                for _, row in edited_agentes.iterrows():
-                    ejecutar_sql(
-                        cur,
-                        """
-                        UPDATE dim_catalogo_agentes
-                        SET nombre_agente = ?, tipo_agente = ?
-                        WHERE codigo_agente = ?
-                        """,
-                        (
-                            limpiar_texto_catalogo(row["nombre_agente"]),
-                            limpiar_texto_catalogo(row["tipo_agente"]),
-                            row["codigo_agente"],
-                        ),
-                    )
-                c_save_a.commit()
-                cur.close()
-                c_save_a.close()
+                try:
+                    asegurar_esquema(c_save_a)
+                    cur = c_save_a.cursor()
+                    for _, row in edited_agentes.iterrows():
+                        ejecutar_sql(
+                            cur,
+                            """
+                            UPDATE dim_catalogo_agentes
+                            SET nombre_agente = ?, tipo_agente = ?
+                            WHERE codigo_agente = ?
+                            """,
+                            (
+                                limpiar_texto_catalogo(row["nombre_agente"]),
+                                limpiar_texto_catalogo(row["tipo_agente"]),
+                                row["codigo_agente"],
+                            ),
+                        )
+                    c_save_a.commit()
+                    cur.close()
+                finally:
+                    _cerrar_conexion_segura(c_save_a)
                 st.cache_data.clear()
                 st.success("✅ Catálogo de agentes actualizado correctamente.")
                 st.rerun()
@@ -3593,7 +3603,7 @@ with tab_catalogo:
                     c_cat_nac,
                 )
         finally:
-            c_cat_nac.close()
+            _cerrar_conexion_segura(c_cat_nac)
 
         if df_nac_cat.empty:
             df_nac_cat = pd.DataFrame(columns=["codigo_agente", "nombre_agente", "activo"])
@@ -3618,43 +3628,45 @@ with tab_catalogo:
 
             if st.button("💾 Guardar Agentes Nacionales", type="primary", key="btn_save_nac"):
                 c_save_nac = obtener_conexion()
-                asegurar_esquema(c_save_nac)
-                cur = c_save_nac.cursor()
-                codigos_en_tabla = []
-                invalidos = []
-                for _, row in edited_nac.iterrows():
-                    cod = limpiar_codigo(row.get("codigo_agente")).upper()
-                    if not cod:
-                        continue
-                    if not cod.startswith("3"):
-                        invalidos.append(cod)
-                        continue
-                    codigos_en_tabla.append(cod)
-                    nom = limpiar_texto_catalogo(row.get("nombre_agente"))
-                    act_val = 1 if bool(row.get("activo", True)) else 0
-                    ejecutar_sql(
-                        cur,
-                        """
-                        INSERT INTO dim_agentes_nacionales (codigo_agente, nombre_agente, activo)
-                        VALUES (?, ?, ?)
-                        ON CONFLICT (codigo_agente) DO UPDATE SET
-                            nombre_agente = excluded.nombre_agente,
-                            activo = excluded.activo
-                        """,
-                        (cod, nom, act_val),
-                    )
-                if codigos_en_tabla:
-                    placeholders = ", ".join(["?"] * len(codigos_en_tabla))
-                    ejecutar_sql(
-                        cur,
-                        f"DELETE FROM dim_agentes_nacionales WHERE codigo_agente NOT IN ({placeholders})",
-                        tuple(codigos_en_tabla),
-                    )
-                else:
-                    ejecutar_sql(cur, "DELETE FROM dim_agentes_nacionales")
-                c_save_nac.commit()
-                cur.close()
-                c_save_nac.close()
+                try:
+                    asegurar_esquema(c_save_nac)
+                    cur = c_save_nac.cursor()
+                    codigos_en_tabla = []
+                    invalidos = []
+                    for _, row in edited_nac.iterrows():
+                        cod = limpiar_codigo(row.get("codigo_agente")).upper()
+                        if not cod:
+                            continue
+                        if not cod.startswith("3"):
+                            invalidos.append(cod)
+                            continue
+                        codigos_en_tabla.append(cod)
+                        nom = limpiar_texto_catalogo(row.get("nombre_agente"))
+                        act_val = 1 if bool(row.get("activo", True)) else 0
+                        ejecutar_sql(
+                            cur,
+                            """
+                            INSERT INTO dim_agentes_nacionales (codigo_agente, nombre_agente, activo)
+                            VALUES (?, ?, ?)
+                            ON CONFLICT (codigo_agente) DO UPDATE SET
+                                nombre_agente = excluded.nombre_agente,
+                                activo = excluded.activo
+                            """,
+                            (cod, nom, act_val),
+                        )
+                    if codigos_en_tabla:
+                        placeholders = ", ".join(["?"] * len(codigos_en_tabla))
+                        ejecutar_sql(
+                            cur,
+                            f"DELETE FROM dim_agentes_nacionales WHERE codigo_agente NOT IN ({placeholders})",
+                            tuple(codigos_en_tabla),
+                        )
+                    else:
+                        ejecutar_sql(cur, "DELETE FROM dim_agentes_nacionales")
+                    c_save_nac.commit()
+                    cur.close()
+                finally:
+                    _cerrar_conexion_segura(c_save_nac)
                 st.cache_data.clear()
                 if invalidos:
                     st.warning(f"Se omitieron códigos que no inician con '3': {', '.join(invalidos)}")
@@ -3680,7 +3692,7 @@ with tab_catalogo:
                 c_cat_cf,
             )
         finally:
-            c_cat_cf.close()
+            _cerrar_conexion_segura(c_cat_cf)
 
         if df_cf_cat.empty:
             df_cf_cat = pd.DataFrame(columns=["codigo_contrato_firme", "agente_autorizado", "agente_contraparte", "descripcion", "activo"])
@@ -3709,43 +3721,45 @@ with tab_catalogo:
 
             if st.button("💾 Guardar Contratos Firmes", type="primary", key="btn_save_cf"):
                 c_save_cf = obtener_conexion()
-                asegurar_esquema(c_save_cf)
-                cur = c_save_cf.cursor()
-                cods_cf = []
-                for _, row in edited_cf.iterrows():
-                    cod_cf = limpiar_codigo(row.get("codigo_contrato_firme")).upper()
-                    ag_tit = limpiar_codigo(row.get("agente_autorizado")).upper()
-                    if not cod_cf or not ag_tit:
-                        continue
-                    cods_cf.append(cod_cf)
-                    ag_cp = limpiar_codigo(row.get("agente_contraparte")).upper()
-                    desc = limpiar_texto_catalogo(row.get("descripcion"))
-                    act_val = 1 if bool(row.get("activo", True)) else 0
-                    ejecutar_sql(
-                        cur,
-                        """
-                        INSERT INTO dim_contratos_firmes (codigo_contrato_firme, agente_autorizado, agente_contraparte, descripcion, activo)
-                        VALUES (?, ?, ?, ?, ?)
-                        ON CONFLICT (codigo_contrato_firme) DO UPDATE SET
-                            agente_autorizado = excluded.agente_autorizado,
-                            agente_contraparte = excluded.agente_contraparte,
-                            descripcion = excluded.descripcion,
-                            activo = excluded.activo
-                        """,
-                        (cod_cf, ag_tit, ag_cp, desc, act_val),
-                    )
-                if cods_cf:
-                    placeholders_cf = ", ".join(["?"] * len(cods_cf))
-                    ejecutar_sql(
-                        cur,
-                        f"DELETE FROM dim_contratos_firmes WHERE codigo_contrato_firme NOT IN ({placeholders_cf})",
-                        tuple(cods_cf),
-                    )
-                else:
-                    ejecutar_sql(cur, "DELETE FROM dim_contratos_firmes")
-                c_save_cf.commit()
-                cur.close()
-                c_save_cf.close()
+                try:
+                    asegurar_esquema(c_save_cf)
+                    cur = c_save_cf.cursor()
+                    cods_cf = []
+                    for _, row in edited_cf.iterrows():
+                        cod_cf = limpiar_codigo(row.get("codigo_contrato_firme")).upper()
+                        ag_tit = limpiar_codigo(row.get("agente_autorizado")).upper()
+                        if not cod_cf or not ag_tit:
+                            continue
+                        cods_cf.append(cod_cf)
+                        ag_cp = limpiar_codigo(row.get("agente_contraparte")).upper()
+                        desc = limpiar_texto_catalogo(row.get("descripcion"))
+                        act_val = 1 if bool(row.get("activo", True)) else 0
+                        ejecutar_sql(
+                            cur,
+                            """
+                            INSERT INTO dim_contratos_firmes (codigo_contrato_firme, agente_autorizado, agente_contraparte, descripcion, activo)
+                            VALUES (?, ?, ?, ?, ?)
+                            ON CONFLICT (codigo_contrato_firme) DO UPDATE SET
+                                agente_autorizado = excluded.agente_autorizado,
+                                agente_contraparte = excluded.agente_contraparte,
+                                descripcion = excluded.descripcion,
+                                activo = excluded.activo
+                            """,
+                            (cod_cf, ag_tit, ag_cp, desc, act_val),
+                        )
+                    if cods_cf:
+                        placeholders_cf = ", ".join(["?"] * len(cods_cf))
+                        ejecutar_sql(
+                            cur,
+                            f"DELETE FROM dim_contratos_firmes WHERE codigo_contrato_firme NOT IN ({placeholders_cf})",
+                            tuple(cods_cf),
+                        )
+                    else:
+                        ejecutar_sql(cur, "DELETE FROM dim_contratos_firmes")
+                    c_save_cf.commit()
+                    cur.close()
+                finally:
+                    _cerrar_conexion_segura(c_save_cf)
                 st.cache_data.clear()
                 st.success("✅ Catálogo de contratos firmes actualizado.")
                 st.rerun()
@@ -3771,51 +3785,53 @@ with tab_catalogo:
                     st.stop()
                 xl_cat = pd.ExcelFile(archivo_cat_up, engine="openpyxl")
                 c_up_cat = obtener_conexion()
-                asegurar_esquema(c_up_cat)
-                cur = c_up_cat.cursor()
-                if "Nodos" in xl_cat.sheet_names:
-                    df_n_up = pd.read_excel(xl_cat, sheet_name="Nodos", engine="openpyxl").fillna("")
-                    for _, r in df_n_up.iterrows():
-                        ejecutar_sql(
-                            cur,
-                            """
-                            INSERT INTO dim_catalogo_nodos (codigo_nodo, pais, nombre_nodo, subestacion, nivel_kv)
-                            VALUES (?, ?, ?, ?, ?)
-                            ON CONFLICT(codigo_nodo) DO UPDATE SET
-                                nombre_nodo=excluded.nombre_nodo,
-                                subestacion=excluded.subestacion,
-                                nivel_kv=excluded.nivel_kv
-                            """,
-                            (
-                                limpiar_codigo(r["codigo_nodo"]),
-                                limpiar_texto_catalogo(r["pais"]),
-                                limpiar_texto_catalogo(r["nombre_nodo"]),
-                                limpiar_texto_catalogo(r["subestacion"]),
-                                limpiar_texto_catalogo(r["nivel_kv"]),
-                            ),
-                        )
-                if "Agentes" in xl_cat.sheet_names:
-                    df_a_up = pd.read_excel(xl_cat, sheet_name="Agentes", engine="openpyxl").fillna("")
-                    for _, r in df_a_up.iterrows():
-                        ejecutar_sql(
-                            cur,
-                            """
-                            INSERT INTO dim_catalogo_agentes (codigo_agente, pais, nombre_agente, tipo_agente)
-                            VALUES (?, ?, ?, ?)
-                            ON CONFLICT(codigo_agente) DO UPDATE SET
-                                nombre_agente=excluded.nombre_agente,
-                                tipo_agente=excluded.tipo_agente
-                            """,
-                            (
-                                limpiar_codigo(r["codigo_agente"]),
-                                limpiar_texto_catalogo(r["pais"]),
-                                limpiar_texto_catalogo(r["nombre_agente"]),
-                                limpiar_texto_catalogo(r["tipo_agente"]),
-                            ),
-                        )
-                c_up_cat.commit()
-                cur.close()
-                c_up_cat.close()
+                try:
+                    asegurar_esquema(c_up_cat)
+                    cur = c_up_cat.cursor()
+                    if "Nodos" in xl_cat.sheet_names:
+                        df_n_up = pd.read_excel(xl_cat, sheet_name="Nodos", engine="openpyxl").fillna("")
+                        for _, r in df_n_up.iterrows():
+                            ejecutar_sql(
+                                cur,
+                                """
+                                INSERT INTO dim_catalogo_nodos (codigo_nodo, pais, nombre_nodo, subestacion, nivel_kv)
+                                VALUES (?, ?, ?, ?, ?)
+                                ON CONFLICT(codigo_nodo) DO UPDATE SET
+                                    nombre_nodo=excluded.nombre_nodo,
+                                    subestacion=excluded.subestacion,
+                                    nivel_kv=excluded.nivel_kv
+                                """,
+                                (
+                                    limpiar_codigo(r["codigo_nodo"]),
+                                    limpiar_texto_catalogo(r["pais"]),
+                                    limpiar_texto_catalogo(r["nombre_nodo"]),
+                                    limpiar_texto_catalogo(r["subestacion"]),
+                                    limpiar_texto_catalogo(r["nivel_kv"]),
+                                ),
+                            )
+                    if "Agentes" in xl_cat.sheet_names:
+                        df_a_up = pd.read_excel(xl_cat, sheet_name="Agentes", engine="openpyxl").fillna("")
+                        for _, r in df_a_up.iterrows():
+                            ejecutar_sql(
+                                cur,
+                                """
+                                INSERT INTO dim_catalogo_agentes (codigo_agente, pais, nombre_agente, tipo_agente)
+                                VALUES (?, ?, ?, ?)
+                                ON CONFLICT(codigo_agente) DO UPDATE SET
+                                    nombre_agente=excluded.nombre_agente,
+                                    tipo_agente=excluded.tipo_agente
+                                """,
+                                (
+                                    limpiar_codigo(r["codigo_agente"]),
+                                    limpiar_texto_catalogo(r["pais"]),
+                                    limpiar_texto_catalogo(r["nombre_agente"]),
+                                    limpiar_texto_catalogo(r["tipo_agente"]),
+                                ),
+                            )
+                    c_up_cat.commit()
+                    cur.close()
+                finally:
+                    _cerrar_conexion_segura(c_up_cat)
                 st.cache_data.clear()
                 st.success("✅ Catálogo importado exitosamente desde Excel.")
                 st.rerun()
@@ -3871,6 +3887,7 @@ if es_admin and tab_ingesta is not None:
 
                     total_xl = max(len(entradas_xlsx), 1)
                     c_ing = obtener_conexion()
+                    error_ing = None
                     try:
                         asegurar_esquema(c_ing)
                         inicializar_bd(c_ing)
@@ -3889,20 +3906,36 @@ if es_admin and tab_ingesta is not None:
                             inicializar_y_sincronizar_catalogo(c_ing)
                             elapsed = time.perf_counter() - t0
                             print(f"[TIEMPO TOTAL] {elapsed:.2f} s")
+                    except Exception:
+                        try:
+                            c_ing.rollback()
+                        except Exception:
+                            pass
+                        error_ing = traceback.format_exc()
+                        print(f"[ERROR INGESTA]\n{error_ing}", flush=True)
                     finally:
-                        c_ing.close()
+                        _cerrar_conexion_segura(c_ing)
 
                     barra.progress(1.0, text="¡Completado!")
-                    st.cache_data.clear()
                     st.session_state["ultimo_log_ingesta"] = log_buffer.getvalue().strip()
+                    if error_ing:
+                        st.session_state["ultimo_error_ingesta"] = error_ing
+                    else:
+                        st.session_state.pop("ultimo_error_ingesta", None)
+                    st.cache_data.clear()
                     st.session_state["uploader_zip_key"] += 1
                     st.rerun()
 
+        if "ultimo_error_ingesta" in st.session_state:
+            st.error("❌ Ocurrió un error al procesar el archivo ZIP:")
+            st.code(st.session_state["ultimo_error_ingesta"], language="text")
+
         if "ultimo_log_ingesta" in st.session_state:
-            st.success("✅ ¡Sincronización completada y catálogo actualizado!")
+            if "ultimo_error_ingesta" not in st.session_state:
+                st.success("✅ ¡Sincronización completada y catálogo actualizado!")
             if st.session_state["ultimo_log_ingesta"]:
                 st.code(st.session_state["ultimo_log_ingesta"], language="text")
-            else:
+            elif "ultimo_error_ingesta" not in st.session_state:
                 st.warning("No se encontraron archivos válidos con patrón PUB004-*.xlsx dentro del ZIP.")
 
         st.divider()
@@ -3921,14 +3954,10 @@ if es_admin and tab_ingesta is not None:
             if st.button("🏷️ Procesar y Guardar Ofertas", type="primary", key="btn_procesar_ofertas_mer"):
                 c_of = obtener_conexion()
                 try:
-                    try:
-                        c_of.rollback()
-                    except Exception:
-                        pass
                     asegurar_esquema(c_of)
                     res_of = cargar_ofertas_excel(c_of, archivos_ofertas)
                 finally:
-                    c_of.close()
+                    _cerrar_conexion_segura(c_of)
                 st.cache_data.clear()
                 st.session_state["uploader_ofertas_key"] += 1
                 st.success(
