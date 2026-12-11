@@ -44,6 +44,9 @@ PREFIJO_PAIS = {
     "6": "PA",
 }
 
+_BD_INICIALIZADA = set()
+_RE_LIMPIA_NUM = re.compile(r"[^\d.\-]")
+
 
 def limpiar_codigo(val):
     if val is None:
@@ -54,7 +57,7 @@ def limpiar_codigo(val):
     except Exception:
         pass
     s = str(val).strip()
-    if s.lower() in ("nan", "none", "null", "<na>"):
+    if not s or s.lower() in ("nan", "none", "null", "<na>"):
         return ""
     if s.endswith(".0"):
         s = s[:-2]
@@ -96,7 +99,7 @@ def _asegurar_sp_cursor(conn, cur):
 
 def _leer_hoja_con_encabezado(xl, nombre_hoja, palabras_clave):
     """Lee una hoja una sola vez y aplica la fila de encabezado detectada."""
-    df_raw = pd.read_excel(xl, sheet_name=nombre_hoja, header=None)
+    df_raw = pd.read_excel(xl, sheet_name=nombre_hoja, header=None, engine="openpyxl")
     if df_raw.empty:
         return None
     hdr_idx = detectar_fila_encabezado(df_raw, palabras_clave)
@@ -138,7 +141,11 @@ def asegurar_columnas_extra(conn):
         cur.close()
 
 
-def inicializar_bd(conn):
+def inicializar_bd(conn, forzar: bool = False):
+    clave = ("pg", ESQUEMA_PG) if es_postgres(conn) else ("sqlite", "mer")
+    if not forzar and clave in _BD_INICIALIZADA:
+        return
+
     inicializar_esquema_completo(conn)
     asegurar_columnas_extra(conn)
     cur = conn.cursor()
@@ -173,6 +180,7 @@ def inicializar_bd(conn):
                 );
             """)
         conn.commit()
+        _BD_INICIALIZADA.add(clave)
     finally:
         cur.close()
 
@@ -199,9 +207,11 @@ def obtener_timestamp_real_eor(zip_info, nombre_interno):
 
 
 def detectar_fila_encabezado(df_raw, palabras_clave):
-    for idx in range(min(25, len(df_raw))):
+    pks = [pk.lower() for pk in palabras_clave]
+    limite = min(25, len(df_raw))
+    for idx in range(limite):
         fila_txt = " ".join(str(x).strip().lower() for x in df_raw.iloc[idx].tolist() if pd.notna(x))
-        if all(pk.lower() in fila_txt for pk in palabras_clave):
+        if all(pk in fila_txt for pk in pks):
             return idx
     return None
 
@@ -242,10 +252,23 @@ def _limpiar_numero_moneda(val):
     s = str(val).strip()
     if not s or s.lower() in ("nan", "none", "null", "-"):
         return np.nan
-    s = re.sub(r"[^\d.\-]", "", s)
+    s = _RE_LIMPIA_NUM.sub("", s)
     if not s or s in (".", "-"):
         return np.nan
     return pd.to_numeric(s, errors="coerce")
+
+
+def _limpiar_serie_numerica(serie: pd.Series) -> pd.Series:
+    """Limpia una columna numérica aprovechando pandas antes de caer a regex celda a celda."""
+    if serie.empty:
+        return pd.Series(dtype=float, index=serie.index)
+    if pd.api.types.is_numeric_dtype(serie):
+        return pd.to_numeric(serie, errors="coerce").astype(float)
+    directa = pd.to_numeric(serie, errors="coerce")
+    mask_falta = directa.isna() & serie.notna()
+    if mask_falta.any():
+        directa.loc[mask_falta] = serie.loc[mask_falta].map(_limpiar_numero_moneda)
+    return directa.astype(float)
 
 
 def _buscar_col_exante(columnas):
@@ -293,7 +316,7 @@ def parsear_hoja_pexante(xl, fecha_op):
             var_name="_col_h",
             value_name="_raw_val",
         )
-        melted["_val"] = melted["_raw_val"].map(_limpiar_numero_moneda)
+        melted["_val"] = _limpiar_serie_numerica(melted["_raw_val"])
         melted = melted.dropna(subset=["_val"])
         if melted.empty:
             return pd.DataFrame()
@@ -312,7 +335,7 @@ def parsear_hoja_pexante(xl, fecha_op):
 
     nodos_s = df[col_nodo].map(limpiar_codigo)
     horas_s = df[col_per].map(normalizar_hora)
-    vals_s = df[col_pre].map(_limpiar_numero_moneda)
+    vals_s = _limpiar_serie_numerica(df[col_pre])
     mask = nodos_s.str.len().gt(0) & nodos_s.str[0].str.isdigit() & horas_s.notna() & vals_s.notna()
     if not mask.any():
         return pd.DataFrame()
@@ -373,10 +396,10 @@ def parsear_hoja_tcp(xl, fecha_op, pais):
         return pd.DataFrame()
 
     sub = df.loc[mask]
-    req_num = sub[c_req].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_req else pd.Series(0.0, index=sub.index)
-    dec_num = sub[c_dec].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_dec else pd.Series(0.0, index=sub.index)
-    pre_num = sub[c_pre].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_pre else pd.Series(0.0, index=sub.index)
-    pred_num = sub[c_pred].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_pred else pd.Series(0.0, index=sub.index)
+    req_num = _limpiar_serie_numerica(sub[c_req]).fillna(0.0) if c_req else pd.Series(0.0, index=sub.index)
+    dec_num = _limpiar_serie_numerica(sub[c_dec]).fillna(0.0) if c_dec else pd.Series(0.0, index=sub.index)
+    pre_num = _limpiar_serie_numerica(sub[c_pre]).fillna(0.0) if c_pre else pd.Series(0.0, index=sub.index)
+    pred_num = _limpiar_serie_numerica(sub[c_pred]).fillna(0.0) if c_pred else pd.Series(0.0, index=sub.index)
 
     return pd.DataFrame({
         "fecha_operacion": fecha_op,
@@ -435,10 +458,10 @@ def parsear_hoja_top(xl, fecha_op, pais):
         return pd.DataFrame()
 
     sub = df.loc[mask]
-    req_num = sub[c_req].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_req else pd.Series(0.0, index=sub.index)
-    dec_num = sub[c_dec].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_dec else pd.Series(0.0, index=sub.index)
-    pre_num = sub[c_pre].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_pre else pd.Series(0.0, index=sub.index)
-    pred_num = sub[c_pred].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_pred else pd.Series(0.0, index=sub.index)
+    req_num = _limpiar_serie_numerica(sub[c_req]).fillna(0.0) if c_req else pd.Series(0.0, index=sub.index)
+    dec_num = _limpiar_serie_numerica(sub[c_dec]).fillna(0.0) if c_dec else pd.Series(0.0, index=sub.index)
+    pre_num = _limpiar_serie_numerica(sub[c_pre]).fillna(0.0) if c_pre else pd.Series(0.0, index=sub.index)
+    pred_num = _limpiar_serie_numerica(sub[c_pred]).fillna(0.0) if c_pred else pd.Series(0.0, index=sub.index)
 
     return pd.DataFrame({
         "fecha_operacion": fecha_op,
@@ -476,14 +499,14 @@ def parsear_hoja_rtr(xl, fecha_op):
         return pd.DataFrame()
 
     horas_s = df[c_per].map(normalizar_hora)
-    fmer_num = df[c_fmer].map(_limpiar_numero_moneda)
+    fmer_num = _limpiar_serie_numerica(df[c_fmer])
     mask = horas_s.notna() & fmer_num.notna()
     if not mask.any():
         return pd.DataFrame()
 
     sub = df.loc[mask]
-    pmer_num = sub[c_pmer].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_pmer else pd.Series(0.0, index=sub.index)
-    fnac_num = sub[c_fnac].map(_limpiar_numero_moneda).fillna(0.0).astype(float) if c_fnac else pd.Series(0.0, index=sub.index)
+    pmer_num = _limpiar_serie_numerica(sub[c_pmer]).fillna(0.0) if c_pmer else pd.Series(0.0, index=sub.index)
+    fnac_num = _limpiar_serie_numerica(sub[c_fnac]).fillna(0.0) if c_fnac else pd.Series(0.0, index=sub.index)
 
     return pd.DataFrame({
         "fecha_operacion": fecha_op,
@@ -507,7 +530,7 @@ def _insertar_df_en_tabla(conn, cur, tabla, df):
         tuple(_valor_limpio_sql(x) for x in r)
         for r in df[cols].to_numpy()
     ]
-    return insertar_lote(conn, tabla_obj, cols, filas, page_size=1000)
+    return insertar_lote(conn, tabla_obj, cols, filas, page_size=2000)
 
 
 def _asegurar_reduccion_cargada(conn, cur, xl, fecha_op, osom, pais):
@@ -538,6 +561,56 @@ def _asegurar_reduccion_cargada(conn, cur, xl, fecha_op, osom, pais):
         except Exception:
             pass
         print(f"   -> Aviso REDUCCION-CONTRATOS ({fecha_op} {osom}): {e_red}")
+
+
+def _registrar_archivo_cargado(conn, cur, tbl_arch, fecha_op, osom, pais, nombre_excel, ts_publicacion_eor, hash_actual):
+    ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    nombre_osom = MAPA_OSOM_NOMBRE.get(osom, osom)
+    params = (fecha_op, osom, pais, nombre_osom, nombre_excel, ts_publicacion_eor, ahora, ts_publicacion_eor, hash_actual)
+    try:
+        ejecutar_sql(
+            cur,
+            f"""
+            INSERT INTO {tbl_arch} (
+                fecha_operacion, codigo_osom, pais, nombre_osom, archivo_origen,
+                timestamp_version, fecha_carga, fecha_publicacion_eor, hash_archivo
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(hash_archivo) DO UPDATE SET
+                fecha_operacion = excluded.fecha_operacion,
+                codigo_osom = excluded.codigo_osom,
+                pais = excluded.pais,
+                nombre_osom = excluded.nombre_osom,
+                archivo_origen = excluded.archivo_origen,
+                timestamp_version = excluded.timestamp_version,
+                fecha_carga = excluded.fecha_carga,
+                fecha_publicacion_eor = excluded.fecha_publicacion_eor
+            """,
+            params,
+        )
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        ejecutar_sql(
+            cur,
+            f"""
+            INSERT INTO {tbl_arch} (
+                fecha_operacion, codigo_osom, pais, nombre_osom, archivo_origen,
+                timestamp_version, fecha_carga, fecha_publicacion_eor, hash_archivo
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(fecha_operacion, codigo_osom) DO UPDATE SET
+                nombre_osom = excluded.nombre_osom,
+                archivo_origen = excluded.archivo_origen,
+                timestamp_version = excluded.timestamp_version,
+                fecha_carga = excluded.fecha_carga,
+                fecha_publicacion_eor = excluded.fecha_publicacion_eor,
+                hash_archivo = excluded.hash_archivo
+            """,
+            params,
+        )
 
 
 def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacion_eor):
@@ -581,31 +654,42 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
                 ejecutar_sql(
                     cur,
                     f"""
-                    SELECT COUNT(*) FROM {tbl_tcp}
+                    SELECT
+                        COUNT(*),
+                        COALESCE(SUM(CASE WHEN COALESCE(TRIM(tipo_oferta), '') != '' AND COALESCE(TRIM(punto_medida_contraparte), '') != '' THEN 1 ELSE 0 END), 0)
+                    FROM {tbl_tcp}
                     WHERE fecha_operacion = ? AND pais = ?
                     """,
                     (fecha_op, pais),
                 )
-                tiene_tcp = (cur.fetchone()[0] or 0) > 0
+                cnt_tcp, cnt_cols = cur.fetchone()
+                tiene_tcp = (cnt_tcp or 0) > 0
+                tiene_cols = tiene_tcp and ((cnt_cols or 0) > 0)
 
-                ejecutar_sql(
-                    cur,
-                    f"""
-                    SELECT COUNT(*) FROM {tbl_tcp}
-                    WHERE fecha_operacion = ? AND pais = ?
-                      AND COALESCE(TRIM(tipo_oferta), '') != ''
-                      AND COALESCE(TRIM(punto_medida_contraparte), '') != ''
-                    """,
-                    (fecha_op, pais),
-                )
-                tiene_cols = (cur.fetchone()[0] or 0) > 0
                 if tiene_tcp and tiene_cols:
-                    xl_chk = pd.ExcelFile(io.BytesIO(contenido_bytes))
+                    try:
+                        tbl_red = _tabla_calificada(conn, "fact_reduccion_contratos")
+                        ejecutar_sql(
+                            cur,
+                            f"SELECT COUNT(*) FROM {tbl_red} WHERE fecha_operacion = ? AND codigo_osom = ?",
+                            (fecha_op, osom),
+                        )
+                        if (cur.fetchone()[0] or 0) > 0:
+                            print(f"[SKIP] {nombre_excel} (idéntico al ya cargado)")
+                            return
+                    except Exception:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+
+                    xl_chk = pd.ExcelFile(io.BytesIO(contenido_bytes), engine="openpyxl")
                     _asegurar_reduccion_cargada(conn, cur, xl_chk, fecha_op, osom, pais)
                     conn.commit()
                     print(f"[SKIP] {nombre_excel} (idéntico al ya cargado)")
                     return
-                xl = pd.ExcelFile(io.BytesIO(contenido_bytes))
+
+                xl = pd.ExcelFile(io.BytesIO(contenido_bytes), engine="openpyxl")
                 df_tcp_pre = parsear_hoja_tcp(xl, fecha_op, pais)
                 print(f"[UPDATE - Puntos Medida / Tipo Oferta] Completando columnas en {fecha_op} {pais} ({osom})...")
             elif ts_prev and ts_publicacion_eor and ts_publicacion_eor < ts_prev:
@@ -617,7 +701,7 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
             print(f"[NUEVO] Cargando {fecha_op} {pais} ({osom}) - Publicación EOR: {ts_publicacion_eor}")
 
         if xl is None:
-            xl = pd.ExcelFile(io.BytesIO(contenido_bytes))
+            xl = pd.ExcelFile(io.BytesIO(contenido_bytes), engine="openpyxl")
 
         df_pex = parsear_hoja_pexante(xl, fecha_op)
         df_tcp = df_tcp_pre if df_tcp_pre is not None else parsear_hoja_tcp(xl, fecha_op, pais)
@@ -669,27 +753,9 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
                 pass
             print(f"   -> Aviso REDUCCION-CONTRATOS ({fecha_op} {osom}): {e_red}")
 
-        ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        nombre_osom = MAPA_OSOM_NOMBRE.get(osom, osom)
-        ejecutar_sql(
-            cur,
-            f"""
-            INSERT INTO {tbl_arch} (
-                fecha_operacion, codigo_osom, pais, nombre_osom, archivo_origen,
-                timestamp_version, fecha_carga, fecha_publicacion_eor, hash_archivo
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(fecha_operacion, codigo_osom) DO UPDATE SET
-                nombre_osom = excluded.nombre_osom,
-                archivo_origen = excluded.archivo_origen,
-                timestamp_version = excluded.timestamp_version,
-                fecha_carga = excluded.fecha_carga,
-                fecha_publicacion_eor = excluded.fecha_publicacion_eor,
-                hash_archivo = excluded.hash_archivo
-            """,
-            (fecha_op, osom, pais, nombre_osom, nombre_excel, ts_publicacion_eor, ahora, ts_publicacion_eor, hash_actual),
+        _registrar_archivo_cargado(
+            conn, cur, tbl_arch, fecha_op, osom, pais, nombre_excel, ts_publicacion_eor, hash_actual
         )
-
         conn.commit()
     except Exception as e_proc:
         try:
