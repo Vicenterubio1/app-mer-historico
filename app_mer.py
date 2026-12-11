@@ -1152,10 +1152,25 @@ def cargar_datos_indicadores_y_precios(f_ini, f_fin, pais_cod):
     try:
         asegurar_esquema(c)
         mapa_nodos = cargar_mapa_etiquetas_nodos()
+        es_pg = es_postgres(c)
+
+        expr_hora = (
+            "LPAD(EXTRACT(HOUR FROM fecha_hora::timestamp)::text, 2, '0')"
+            if es_pg
+            else "strftime('%H', fecha_hora)"
+        )
+        expr_fecha = (
+            "TO_CHAR(fecha_hora::timestamp, 'YYYY-MM-DD')"
+            if es_pg
+            else "date(fecha_hora)"
+        )
+
         df_pex = ejecutar_consulta_df(
-            """
-            SELECT fecha_operacion AS fecha, strftime('%H', fecha_hora) AS hora,
-                   codigo_nodo AS nodo_raw, precio_exante_usd AS precio_usd
+            f"""
+            SELECT fecha_operacion AS fecha,
+                   {expr_hora} AS hora,
+                   codigo_nodo AS nodo_raw,
+                   precio_exante_usd AS precio_usd
             FROM fact_precios_exante
             WHERE fecha_operacion BETWEEN ? AND ?
             """,
@@ -1188,7 +1203,7 @@ def cargar_datos_indicadores_y_precios(f_ini, f_fin, pais_cod):
                    SUM(mw_declarada) AS declarada,
                    SUM(mw_predespachados) AS predespachada
             FROM fact_oportunidad_top
-            WHERE date(fecha_hora) BETWEEN ? AND ? {cond_pais}
+            WHERE {expr_fecha} BETWEEN ? AND ? {cond_pais}
             GROUP BY LOWER(TRIM(tipo_transaccion))
             """,
             c,
@@ -1199,7 +1214,7 @@ def cargar_datos_indicadores_y_precios(f_ini, f_fin, pais_cod):
             f"""
             SELECT SUM(ABS(mw_predespachados)) AS mwh
             FROM fact_contratos_tcp
-            WHERE date(fecha_hora) BETWEEN ? AND ? {cond_pais}
+            WHERE {expr_fecha} BETWEEN ? AND ? {cond_pais}
               AND UPPER(TRIM(COALESCE(tipo_contrato, ''))) = 'CNFFF'
               AND LOWER(TRIM(COALESCE(tipo_oferta, ''))) = 'o.i. flexibilidad'
               AND ABS(COALESCE(mw_predespachados, 0)) > 1e-9
@@ -1227,7 +1242,7 @@ def cargar_datos_indicadores_y_precios(f_ini, f_fin, pais_cod):
                    SUM(mw_declarada) AS declarada,
                    SUM(mw_predespachados) AS predespachada
             FROM fact_contratos_tcp
-            WHERE date(fecha_hora) BETWEEN ? AND ? {cond_pais}
+            WHERE {expr_fecha} BETWEEN ? AND ? {cond_pais}
               AND NOT (
                   LOWER(TRIM(tipo_transaccion)) = 'i'
                   AND UPPER(TRIM(COALESCE(tipo_contrato, ''))) = 'CNFFF'
@@ -1362,11 +1377,12 @@ def cargar_auditoria_cache():
     c = obtener_conexion()
     try:
         asegurar_esquema(c)
+        agg_paises = "STRING_AGG(pais, ', ' ORDER BY pais)" if es_postgres(c) else "GROUP_CONCAT(pais, ', ')"
         df_resumen = ejecutar_consulta_df(
-            """
+            f"""
             SELECT fecha_operacion AS fecha_operativa,
                    COUNT(*) AS paises_cargados,
-                   GROUP_CONCAT(pais, ', ') AS lista_paises,
+                   {agg_paises} AS lista_paises,
                    MAX(fecha_carga) AS ultima_actualizacion
             FROM dim_archivos_cargados
             GROUP BY fecha_operacion
