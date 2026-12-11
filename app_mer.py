@@ -827,11 +827,17 @@ es_agente = usuario_actual["rol"] == "agente"
 # FUNCIONES DE CATÁLOGO MAESTRO E INICIALIZACIÓN
 # ==========================================
 def inicializar_y_sincronizar_catalogo(conn):
+    t_cat0 = time.perf_counter()
     asegurar_esquema(conn)
     asegurar_tabla_ofertas(conn)
     asegurar_tablas_potencia(conn)
     asegurar_tabla_potencia_manual(conn)
     cur = conn.cursor()
+
+    if es_postgres(conn):
+        cur.execute("SET LOCAL statement_timeout = '15s'")
+
+    print("[CAT] 1. Creando tablas catálogo...", flush=True)
     ejecutar_sql(
         cur,
         """
@@ -877,7 +883,10 @@ def inicializar_y_sincronizar_catalogo(conn):
         )
         """,
     )
+    print(f"[CAT] 1. OK ({time.perf_counter() - t_cat0:.2f}s)", flush=True)
 
+    t_s = time.perf_counter()
+    print("[CAT] 2. Limpiando textos nulos...", flush=True)
     ejecutar_sql(
         cur,
         """
@@ -902,7 +911,10 @@ def inicializar_y_sincronizar_catalogo(conn):
         WHERE LOWER(TRIM(COALESCE(nombre_nodo, ''))) IN ('nan', 'none', 'null', '<na>')
         """,
     )
+    print(f"[CAT] 2. OK ({time.perf_counter() - t_s:.2f}s)", flush=True)
 
+    t_s = time.perf_counter()
+    print("[CAT] 3. Sincronizando nodos desde fact_precios_exante...", flush=True)
     ejecutar_sql(
         cur,
         """
@@ -919,7 +931,10 @@ def inicializar_y_sincronizar_catalogo(conn):
         ON CONFLICT (codigo_nodo) DO NOTHING
         """,
     )
+    print(f"[CAT] 3. OK ({time.perf_counter() - t_s:.2f}s)", flush=True)
 
+    t_s = time.perf_counter()
+    print("[CAT] 4. Sincronizando agentes desde fact_oportunidad_top y fact_contratos_tcp...", flush=True)
     ejecutar_sql(
         cur,
         """
@@ -946,7 +961,10 @@ def inicializar_y_sincronizar_catalogo(conn):
         ON CONFLICT (codigo_agente) DO NOTHING
         """,
     )
+    print(f"[CAT] 4. OK ({time.perf_counter() - t_s:.2f}s)", flush=True)
 
+    t_s = time.perf_counter()
+    print("[CAT] 5. Upsert directorio oficial MER...", flush=True)
     filas_dir = []
     for cod_reg, (razon_social, actividad) in DIRECTORIO_AGENTES_MER.items():
         cod_clean = limpiar_codigo(cod_reg)
@@ -997,7 +1015,10 @@ def inicializar_y_sincronizar_catalogo(conn):
                 """,
                 filas_dir,
             )
+    print(f"[CAT] 5. OK ({time.perf_counter() - t_s:.2f}s)", flush=True)
 
+    t_s = time.perf_counter()
+    print("[CAT] 6. Sincronizando dim_agentes_nacionales y commit...", flush=True)
     ejecutar_sql(
         cur,
         """
@@ -1018,6 +1039,7 @@ def inicializar_y_sincronizar_catalogo(conn):
 
     conn.commit()
     cur.close()
+    print(f"[CAT] 6. OK ({time.perf_counter() - t_s:.2f}s) | TOTAL: {time.perf_counter() - t_cat0:.2f}s", flush=True)
 
 
 @st.cache_resource
