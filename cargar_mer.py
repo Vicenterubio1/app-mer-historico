@@ -3,6 +3,7 @@ import io
 import re
 import zipfile
 import hashlib
+import traceback
 from datetime import datetime
 import numpy as np
 import pandas as pd
@@ -554,13 +555,13 @@ def _asegurar_reduccion_cargada(conn, cur, xl, fecha_op, osom, pais):
             )
             conn.commit()
             if n_red > 0:
-                print(f"   -> REDUCCION-CONTRATOS: {n_red} registro(s) guardados para {fecha_op} ({osom})")
+                print(f"   -> REDUCCION-CONTRATOS: {n_red} registro(s) guardados para {fecha_op} ({osom})", flush=True)
     except Exception as e_red:
         try:
             conn.rollback()
         except Exception:
             pass
-        print(f"   -> Aviso REDUCCION-CONTRATOS ({fecha_op} {osom}): {e_red}")
+        print(f"   -> Aviso REDUCCION-CONTRATOS ({fecha_op} {osom}): {e_red}", flush=True)
 
 
 def _registrar_archivo_cargado(conn, cur, tbl_arch, fecha_op, osom, pais, nombre_excel, ts_publicacion_eor, hash_actual):
@@ -616,7 +617,7 @@ def _registrar_archivo_cargado(conn, cur, tbl_arch, fecha_op, osom, pais, nombre
 def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacion_eor):
     fecha_op, osom, pais = extraer_metadatos_nombre(nombre_excel)
     if not fecha_op or not osom:
-        print(f"[IGNORADO] Nombre no reconocido: {nombre_excel}")
+        print(f"[IGNORADO] Nombre no reconocido: {nombre_excel}", flush=True)
         return
 
     try:
@@ -675,7 +676,7 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
                             (fecha_op, osom),
                         )
                         if (cur.fetchone()[0] or 0) > 0:
-                            print(f"[SKIP] {nombre_excel} (idéntico al ya cargado)")
+                            print(f"[SKIP] {nombre_excel} (idéntico al ya cargado; vigente: {arch_prev})", flush=True)
                             return
                     except Exception:
                         try:
@@ -686,23 +687,30 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
                     xl_chk = pd.ExcelFile(io.BytesIO(contenido_bytes), engine="openpyxl")
                     _asegurar_reduccion_cargada(conn, cur, xl_chk, fecha_op, osom, pais)
                     conn.commit()
-                    print(f"[SKIP] {nombre_excel} (idéntico al ya cargado)")
+                    print(f"[SKIP] {nombre_excel} (idéntico al ya cargado; vigente: {arch_prev})", flush=True)
                     return
 
                 xl = pd.ExcelFile(io.BytesIO(contenido_bytes), engine="openpyxl")
                 df_tcp_pre = parsear_hoja_tcp(xl, fecha_op, pais)
-                print(f"[UPDATE - Puntos Medida / Tipo Oferta] Completando columnas en {fecha_op} {pais} ({osom})...")
+                print(f"[UPDATE - Puntos Medida / Tipo Oferta] Completando columnas en {fecha_op} {pais} ({osom})...", flush=True)
             elif ts_prev and ts_publicacion_eor and ts_publicacion_eor < ts_prev:
-                print(f"[SKIP - Versión antigua] {nombre_excel} ({ts_publicacion_eor}) es anterior a {arch_prev} ({ts_prev})")
+                print(
+                    f"[SKIP - Versión antigua] {nombre_excel} ({ts_publicacion_eor}) es anterior a {arch_prev} ({ts_prev})",
+                    flush=True,
+                )
                 return
             else:
-                print(f"[UPDATE] Actualizando {fecha_op} {pais} ({osom}) con versión más reciente ({ts_publicacion_eor})...")
+                print(
+                    f"[UPDATE] Actualizando {fecha_op} {pais} ({osom}) con versión más reciente ({ts_publicacion_eor})...",
+                    flush=True,
+                )
         else:
-            print(f"[NUEVO] Cargando {fecha_op} {pais} ({osom}) - Publicación EOR: {ts_publicacion_eor}")
+            print(f"[NUEVO] Cargando {fecha_op} {pais} ({osom}) - Publicación EOR: {ts_publicacion_eor}", flush=True)
 
         if xl is None:
             xl = pd.ExcelFile(io.BytesIO(contenido_bytes), engine="openpyxl")
 
+        print(f"   -> Hojas detectadas en {nombre_excel}: {xl.sheet_names}", flush=True)
         df_pex = parsear_hoja_pexante(xl, fecha_op)
         df_tcp = df_tcp_pre if df_tcp_pre is not None else parsear_hoja_tcp(xl, fecha_op, pais)
         df_top = parsear_hoja_top(xl, fecha_op, pais)
@@ -733,7 +741,7 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
             n_rtr = _insertar_df_en_tabla(conn, cur, tbl_rtr, df_rtr)
 
         conn.commit()
-        print(f"   -> Filas guardadas: PEX={n_pex}, TCP={n_tcp}, TOP={n_top}, RTR={n_rtr}")
+        print(f"   -> Filas guardadas: PEX={n_pex}, TCP={n_tcp}, TOP={n_top}, RTR={n_rtr}", flush=True)
 
         try:
             n_red = parsear_y_guardar_reduccion_contratos(
@@ -745,13 +753,13 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
             )
             conn.commit()
             if n_red > 0:
-                print(f"   -> REDUCCION-CONTRATOS: {n_red} registro(s) guardados para {fecha_op} ({osom})")
+                print(f"   -> REDUCCION-CONTRATOS: {n_red} registro(s) guardados para {fecha_op} ({osom})", flush=True)
         except Exception as e_red:
             try:
                 conn.rollback()
             except Exception:
                 pass
-            print(f"   -> Aviso REDUCCION-CONTRATOS ({fecha_op} {osom}): {e_red}")
+            print(f"   -> Aviso REDUCCION-CONTRATOS ({fecha_op} {osom}): {e_red}", flush=True)
 
         _registrar_archivo_cargado(
             conn, cur, tbl_arch, fecha_op, osom, pais, nombre_excel, ts_publicacion_eor, hash_actual
@@ -762,7 +770,8 @@ def procesar_excel_en_memoria(conn, nombre_excel, contenido_bytes, ts_publicacio
             conn.rollback()
         except Exception:
             pass
-        print(f"[ERROR PROCESANDO] {nombre_excel}: {e_proc}")
+        print(f"[ERROR PROCESANDO] {nombre_excel}: {e_proc}", flush=True)
+        print(traceback.format_exc(), flush=True)
     finally:
         cur.close()
 
