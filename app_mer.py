@@ -1428,30 +1428,6 @@ def renderizar_modulo_declaraciones_contratos(mapa_agentes_dict):
             "Regla de horario (Hora Honduras): declaraciones para **mañana** habilitadas hasta las **09:00 AM**; "
             "declaraciones para **después de mañana** habilitadas sin restricción."
         )
-def dias_del_mes(fecha_operacion) -> int:
-    """Devuelve los días reales del mes (30 en noviembre, 31 en meses de 31 días, etc.)."""
-    anio = int(fecha_operacion.year)
-    mes = int(fecha_operacion.month)
-    return calendar.monthrange(anio, mes)[1]
-
-
-def calcular_pago_potencia_hora(
-    contrato: str,
-    mw_predespachados: float,
-    hay_reduccion: bool,
-    fecha_operacion,
-    tarifa_potencia: float = 8.78,
-) -> float:
-    """
-    Calcula el pago por potencia horario (US$) para Copán o Prados.
-    - Con reducción: usa MW Predespachados.
-    - Sin reducción: usa 30 MW para Copán y 20 MW para Prados.
-    """
-    dias_mes = dias_del_mes(fecha_operacion)
-    mw_pred = float(mw_predespachados or 0.0)
-
-    if hay_reduccion:
-        mw_calculo = mw_pred
     else:
         st.subheader("📤 Carga de Declaración de Contratos Regionales")
         st.caption(
@@ -1656,11 +1632,6 @@ def calcular_pago_potencia_hora(
                 if c in df_envios.columns
             ]
             st.dataframe(df_envios[cols_agente_vista], width="stretch", hide_index=True)
-        clave = (contrato or "").strip().upper()
-        if "COPAN" in clave:
-            mw_calculo = 30.0
-        elif "PRADOS" in clave:
-            mw_calculo = 20.0
         else:
             st.dataframe(df_envios, width="stretch", hide_index=True)
     else:
@@ -1814,7 +1785,6 @@ else:
     ])
     tab_declaraciones = None
     tab_ingesta = None
-            mw_calculo = mw_pred
 
 if tab_declaraciones is not None:
     with tab_declaraciones:
@@ -4026,4 +3996,3 @@ if tab_auditoria is not None:
             st.dataframe(df_detalle, width="stretch", hide_index=True)
         else:
             st.info("No hay archivos registrados en la auditoría todavía.")
-    return (mw_calculo * tarifa_potencia * 1000.0) / (24.0 * dias_mes)
