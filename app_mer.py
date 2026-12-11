@@ -12,6 +12,11 @@ import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+try:
+    from psycopg2.extras import execute_values
+except Exception:
+    execute_values = None
+
 from db_mer import (
     obtener_conexion,
     ejecutar_consulta_df,
@@ -19,7 +24,11 @@ from db_mer import (
     es_postgres,
     ESQUEMA_PG,
 )
-from cargar_mer import procesar_carpeta, inicializar_bd
+from cargar_mer import (
+    inicializar_bd,
+    obtener_timestamp_real_eor,
+    procesar_excel_en_memoria,
+)
 from ofertas_mer import (
     asegurar_tabla_ofertas,
     cargar_ofertas_excel,
@@ -29,7 +38,6 @@ from potencia_mer import (
     TARIFA_POTENCIA_6GPANAM,
     asegurar_tablas_potencia,
     calcular_potencia_mensual_bd,
-    sincronizar_reducciones_desde_zip_o_carpeta,
 )
 from consultar_mer import (
     exportar_reporte_mer,
@@ -749,7 +757,7 @@ def pantalla_login():
             ingresar = st.form_submit_button(
                 "🔓 Ingresar al Sistema",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 disabled=esta_bloqueado,
             )
 
@@ -869,7 +877,6 @@ def inicializar_y_sincronizar_catalogo(conn):
         )
         """,
     )
-    conn.commit()
 
     ejecutar_sql(
         cur,
@@ -896,53 +903,82 @@ def inicializar_y_sincronizar_catalogo(conn):
         """,
     )
 
-    nodos_bd = ejecutar_consulta_df(
-        "SELECT DISTINCT codigo_nodo AS cod FROM fact_precios_exante WHERE codigo_nodo IS NOT NULL",
-        conn,
-    )
-    if not nodos_bd.empty:
-        for cod in nodos_bd["cod"]:
-            cod_clean = limpiar_codigo(cod)
-            if cod_clean:
-                pais_est = PREFIJO_PAIS.get(cod_clean[0], "OTRO")
-                ejecutar_sql(
-                    cur,
-                    "INSERT INTO dim_catalogo_nodos (codigo_nodo, pais) VALUES (?, ?) ON CONFLICT (codigo_nodo) DO NOTHING",
-                    (cod_clean, pais_est),
-                )
-
-    agentes_bd = ejecutar_consulta_df(
+    ejecutar_sql(
+        cur,
         """
-        SELECT DISTINCT TRIM(codigo_agente) AS cod, pais FROM fact_oportunidad_top WHERE codigo_agente IS NOT NULL
-        UNION
-        SELECT DISTINCT TRIM(codigo_agente) AS cod, pais FROM fact_contratos_tcp WHERE codigo_agente IS NOT NULL
-        UNION
-        SELECT DISTINCT TRIM(agente_contraparte) AS cod,
-               CASE SUBSTR(TRIM(agente_contraparte), 1, 1)
-                   WHEN '1' THEN 'GT' WHEN '2' THEN 'SV' WHEN '3' THEN 'HN'
-                   WHEN '4' THEN 'NI' WHEN '5' THEN 'CR' WHEN '6' THEN 'PA'
-                   ELSE 'OTRO'
-               END AS pais
-        FROM fact_contratos_tcp WHERE agente_contraparte IS NOT NULL AND TRIM(agente_contraparte) != ''
+        INSERT INTO dim_catalogo_nodos (codigo_nodo, pais)
+        SELECT DISTINCT
+            TRIM(codigo_nodo) AS cod,
+            CASE SUBSTR(TRIM(codigo_nodo), 1, 1)
+                WHEN '1' THEN 'GT' WHEN '2' THEN 'SV' WHEN '3' THEN 'HN'
+                WHEN '4' THEN 'NI' WHEN '5' THEN 'CR' WHEN '6' THEN 'PA'
+                ELSE 'OTRO'
+            END AS pais
+        FROM fact_precios_exante
+        WHERE codigo_nodo IS NOT NULL AND TRIM(codigo_nodo) != ''
+        ON CONFLICT (codigo_nodo) DO NOTHING
         """,
-        conn,
     )
-    if not agentes_bd.empty:
-        for _, row in agentes_bd.iterrows():
-            cod_clean = limpiar_codigo(row["cod"])
-            if cod_clean:
-                ejecutar_sql(
-                    cur,
-                    "INSERT INTO dim_catalogo_agentes (codigo_agente, pais) VALUES (?, ?) ON CONFLICT (codigo_agente) DO NOTHING",
-                    (cod_clean, row["pais"]),
-                )
 
+    ejecutar_sql(
+        cur,
+        """
+        INSERT INTO dim_catalogo_agentes (codigo_agente, pais)
+        SELECT DISTINCT cod, pais FROM (
+            SELECT TRIM(codigo_agente) AS cod, pais
+            FROM fact_oportunidad_top
+            WHERE codigo_agente IS NOT NULL AND TRIM(codigo_agente) != ''
+            UNION
+            SELECT TRIM(codigo_agente) AS cod, pais
+            FROM fact_contratos_tcp
+            WHERE codigo_agente IS NOT NULL AND TRIM(codigo_agente) != ''
+            UNION
+            SELECT TRIM(agente_contraparte) AS cod,
+                   CASE SUBSTR(TRIM(agente_contraparte), 1, 1)
+                       WHEN '1' THEN 'GT' WHEN '2' THEN 'SV' WHEN '3' THEN 'HN'
+                       WHEN '4' THEN 'NI' WHEN '5' THEN 'CR' WHEN '6' THEN 'PA'
+                       ELSE 'OTRO'
+                   END AS pais
+            FROM fact_contratos_tcp
+            WHERE agente_contraparte IS NOT NULL AND TRIM(agente_contraparte) != ''
+        ) sub
+        WHERE cod != ''
+        ON CONFLICT (codigo_agente) DO NOTHING
+        """,
+    )
+
+    filas_dir = []
     for cod_reg, (razon_social, actividad) in DIRECTORIO_AGENTES_MER.items():
         cod_clean = limpiar_codigo(cod_reg)
         if cod_clean:
             pais_reg = PREFIJO_PAIS.get(cod_clean[0], "OTRO")
-            ejecutar_sql(
+            filas_dir.append((cod_clean, pais_reg, razon_social.strip(), actividad.strip()))
+
+    if filas_dir:
+        if es_postgres(conn) and execute_values is not None:
+            execute_values(
                 cur,
+                f"""
+                INSERT INTO {ESQUEMA_PG}.dim_catalogo_agentes (codigo_agente, pais, nombre_agente, tipo_agente)
+                VALUES %s
+                ON CONFLICT (codigo_agente) DO UPDATE SET
+                    pais = COALESCE(NULLIF({ESQUEMA_PG}.dim_catalogo_agentes.pais, ''), EXCLUDED.pais),
+                    nombre_agente = CASE
+                        WHEN LOWER(TRIM(COALESCE({ESQUEMA_PG}.dim_catalogo_agentes.nombre_agente, ''))) IN ('', 'nan', 'none', 'null', '<na>')
+                        THEN EXCLUDED.nombre_agente
+                        ELSE {ESQUEMA_PG}.dim_catalogo_agentes.nombre_agente
+                    END,
+                    tipo_agente = CASE
+                        WHEN LOWER(TRIM(COALESCE({ESQUEMA_PG}.dim_catalogo_agentes.tipo_agente, ''))) IN ('', 'nan', 'none', 'null', '<na>')
+                        THEN EXCLUDED.tipo_agente
+                        ELSE {ESQUEMA_PG}.dim_catalogo_agentes.tipo_agente
+                    END
+                """,
+                filas_dir,
+                page_size=500,
+            )
+        else:
+            cur.executemany(
                 """
                 INSERT INTO dim_catalogo_agentes (codigo_agente, pais, nombre_agente, tipo_agente)
                 VALUES (?, ?, ?, ?)
@@ -959,38 +995,26 @@ def inicializar_y_sincronizar_catalogo(conn):
                         ELSE dim_catalogo_agentes.tipo_agente
                     END
                 """,
-                (cod_clean, pais_reg, razon_social.strip(), actividad.strip()),
+                filas_dir,
             )
 
-    agentes_hn_cat = ejecutar_consulta_df(
+    ejecutar_sql(
+        cur,
         """
-        SELECT codigo_agente, nombre_agente
-          FROM dim_catalogo_agentes
-         WHERE UPPER(TRIM(COALESCE(pais, ''))) = 'HN'
-            OR UPPER(TRIM(codigo_agente)) LIKE '3%'
+        INSERT INTO dim_agentes_nacionales (codigo_agente, nombre_agente, activo)
+        SELECT UPPER(TRIM(codigo_agente)), TRIM(COALESCE(nombre_agente, '')), 1
+        FROM dim_catalogo_agentes
+        WHERE UPPER(TRIM(COALESCE(pais, ''))) = 'HN'
+           OR UPPER(TRIM(codigo_agente)) LIKE '3%'
+        ON CONFLICT (codigo_agente) DO UPDATE SET
+            nombre_agente = CASE
+                WHEN TRIM(COALESCE(dim_agentes_nacionales.nombre_agente, '')) = ''
+                     AND TRIM(COALESCE(excluded.nombre_agente, '')) != ''
+                THEN excluded.nombre_agente
+                ELSE dim_agentes_nacionales.nombre_agente
+            END
         """,
-        conn,
     )
-    if not agentes_hn_cat.empty:
-        for _, row in agentes_hn_cat.iterrows():
-            cod_nac = limpiar_codigo(row.get("codigo_agente")).upper()
-            if cod_nac and cod_nac.startswith("3"):
-                nom_nac = limpiar_texto_catalogo(row.get("nombre_agente"))
-                ejecutar_sql(
-                    cur,
-                    """
-                    INSERT INTO dim_agentes_nacionales (codigo_agente, nombre_agente, activo)
-                    VALUES (?, ?, 1)
-                    ON CONFLICT (codigo_agente) DO UPDATE SET
-                        nombre_agente = CASE
-                            WHEN TRIM(COALESCE(dim_agentes_nacionales.nombre_agente, '')) = ''
-                                 AND ? != ''
-                            THEN ?
-                            ELSE dim_agentes_nacionales.nombre_agente
-                        END
-                    """,
-                    (cod_nac, nom_nac, nom_nac, nom_nac),
-                )
 
     conn.commit()
     cur.close()
@@ -1430,7 +1454,7 @@ def renderizar_modulo_declaraciones_contratos(mapa_agentes_dict):
             data=plantilla_vacia_bytes,
             file_name=f"Plantilla_Contratos_EOR_{fecha_decl_iso.replace('-', '')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
+            width="stretch",
             key="dl_plantilla_vacia_decl",
         )
 
@@ -1492,11 +1516,11 @@ def renderizar_modulo_declaraciones_contratos(mapa_agentes_dict):
 
         if not df_hallazgos.empty:
             st.markdown("**Resultado de Validación del Archivo:**")
-            st.dataframe(df_hallazgos, use_container_width=True, hide_index=True)
+            st.dataframe(df_hallazgos, width="stretch", hide_index=True)
 
         if regs_limpios:
             with st.expander("👁️ Vista previa de tus registros detectados", expanded=False):
-                st.dataframe(pd.DataFrame(regs_limpios), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(regs_limpios), width="stretch", hide_index=True)
 
         if bloqueado:
             st.error("⛔ El archivo contiene **ERRORES bloqueantes** (o filas/contratos de otro agente). Corrígelos y vuelve a subirlo.")
@@ -1573,9 +1597,9 @@ def renderizar_modulo_declaraciones_contratos(mapa_agentes_dict):
                 ]
                 if c in df_envios.columns
             ]
-            st.dataframe(df_envios[cols_agente_vista], use_container_width=True, hide_index=True)
+            st.dataframe(df_envios[cols_agente_vista], width="stretch", hide_index=True)
         else:
-            st.dataframe(df_envios, use_container_width=True, hide_index=True)
+            st.dataframe(df_envios, width="stretch", hide_index=True)
     else:
         st.info(f"Aún no hay declaraciones registradas para `{fecha_decl_iso}`.")
 
@@ -1594,7 +1618,7 @@ def renderizar_modulo_declaraciones_contratos(mapa_agentes_dict):
                 f"**{len(agentes_incluidos)} agente(s)** integrados ({', '.join(agentes_incluidos)}) · "
                 f"**{len(df_cons)} fila(s)** vigentes listas para el EOR."
             )
-            st.dataframe(df_cons, use_container_width=True, hide_index=True)
+            st.dataframe(df_cons, width="stretch", hide_index=True)
 
             col_ex1, col_ex2 = st.columns(2)
             with col_ex1:
@@ -1609,7 +1633,7 @@ def renderizar_modulo_declaraciones_contratos(mapa_agentes_dict):
                     file_name=f"HON{fecha_decl_iso.replace('-', '')}_integrada.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                     key="dl_decl_xlsx_eor",
                 )
             with col_ex2:
@@ -1624,7 +1648,7 @@ def renderizar_modulo_declaraciones_contratos(mapa_agentes_dict):
                     file_name=f"HON{fecha_decl_iso.replace('-', '')}con.xml",
                     mime="application/xml",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                     key="dl_decl_xml_eor",
                 )
 
@@ -1657,7 +1681,7 @@ else:
 st.sidebar.markdown(f"### 👋 Hola, **{usuario_actual['nombre']}**")
 st.sidebar.caption(f"Usuario: `{usuario_actual['usuario']}` · Rol: **{rol_badge}**")
 
-if st.sidebar.button("🚪 Cerrar sesión", use_container_width=True):
+if st.sidebar.button("🚪 Cerrar sesión", width="stretch"):
     limpiar_estado_sesion_usuario()
     st.session_state["usuario_activo"] = None
     st.rerun()
@@ -1871,7 +1895,7 @@ with tab_reportes:
                 if st.button(
                     "📄 Generar PDF Diario Agente",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=not bool(ag_diario_sel),
                     key="btn_pdf_diario_ag",
                 ):
@@ -1916,7 +1940,7 @@ with tab_reportes:
                         data=st.session_state["pdf_diario_ag_bytes"],
                         file_name=st.session_state["pdf_diario_ag_nombre"],
                         mime="application/pdf",
-                        use_container_width=True,
+                        width="stretch",
                         key="dl_pdf_diario_ag",
                         on_click=limpiar_descarga,
                         args=("pdf_diario_ag_bytes", "pdf_diario_ag_nombre"),
@@ -1944,7 +1968,7 @@ with tab_reportes:
 
                     st.dataframe(
                         df_d_prev.style.format(_formato_preview_3dec_mwh(df_d_prev, "Hora")),
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                         height=310,
                     )
@@ -2195,7 +2219,7 @@ with tab_reportes:
                 if usar_manual_m_ag and st.button(
                     "💾 Guardar Potencia en BD",
                     key="btn_guardar_pot_manual_m_ag",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=not bool(ag_mensual_sel),
                 ):
                     val1_g = round(float(st.session_state.get(key_man1_m, monto_manual_1_m_ag) or 0.0), 2)
@@ -2234,7 +2258,7 @@ with tab_reportes:
                     limpiar_descarga("pdf_todos_ag_bytes", "pdf_todos_ag_nombre")
                     st.rerun()
 
-                if st.button("🔄 Recalcular Horas BD", key="btn_recalc_horas_m_ag", use_container_width=True):
+                if st.button("🔄 Recalcular Horas BD", key="btn_recalc_horas_m_ag", width="stretch"):
                     cargar_horas_potencia_bd_cache.clear()
                     st.session_state.pop(key_h1_m, None)
                     st.session_state.pop(key_h2_m, None)
@@ -2259,7 +2283,7 @@ with tab_reportes:
                 if st.button(
                     "📄 Generar PDF Mensual Agente",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=not bool(ag_mensual_sel),
                     key="btn_pdf_mensual_ag",
                 ):
@@ -2324,7 +2348,7 @@ with tab_reportes:
                         data=st.session_state["pdf_mensual_ag_bytes"],
                         file_name=st.session_state["pdf_mensual_ag_nombre"],
                         mime="application/pdf",
-                        use_container_width=True,
+                        width="stretch",
                         key="dl_pdf_mensual_ag",
                         on_click=limpiar_descarga,
                         args=("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre"),
@@ -2381,7 +2405,7 @@ with tab_reportes:
 
                     st.dataframe(
                         df_m_prev.style.format(fmt_dict_m),
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                         height=340,
                     )
@@ -2604,7 +2628,7 @@ with tab_reportes:
                 if usar_manual_t_ag and st.button(
                     "💾 Guardar Potencia en BD",
                     key="btn_guardar_pot_manual_t_ag",
-                    use_container_width=True,
+                    width="stretch",
                 ):
                     val1_tg = round(float(st.session_state.get(key_man1_t, monto_manual_1_t_ag) or 0.0), 2)
                     val2_tg = round(float(st.session_state.get(key_man2_t, monto_manual_2_t_ag) or 0.0), 2)
@@ -2642,7 +2666,7 @@ with tab_reportes:
                     limpiar_descarga("pdf_mensual_ag_bytes", "pdf_mensual_ag_nombre")
                     st.rerun()
 
-                if st.button("🔄 Recalcular Horas BD", key="btn_recalc_horas_t_ag", use_container_width=True):
+                if st.button("🔄 Recalcular Horas BD", key="btn_recalc_horas_t_ag", width="stretch"):
                     cargar_horas_potencia_bd_cache.clear()
                     st.session_state.pop(key_h1_t, None)
                     st.session_state.pop(key_h2_t, None)
@@ -2667,7 +2691,7 @@ with tab_reportes:
                 if st.button(
                     "📄 Generar PDF Consolidado",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=not bool(st.session_state.get("todos_ag_lista", default_ags_cons)),
                     key="btn_pdf_todos_ag",
                 ):
@@ -2733,7 +2757,7 @@ with tab_reportes:
                         data=st.session_state["pdf_todos_ag_bytes"],
                         file_name=st.session_state["pdf_todos_ag_nombre"],
                         mime="application/pdf",
-                        use_container_width=True,
+                        width="stretch",
                         key="dl_pdf_todos_ag",
                         on_click=limpiar_descarga,
                         args=("pdf_todos_ag_bytes", "pdf_todos_ag_nombre"),
@@ -2802,7 +2826,7 @@ with tab_reportes:
 
                     st.dataframe(
                         df_t_prev.style.format(fmt_dict_t),
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                         height=340,
                     )
@@ -2918,7 +2942,7 @@ with tab_reportes:
                         "CNFFF_MWh": fmt_dash,
                         "Total_MWh": "{:,.3f}",
                     }),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                     height=310,
                 )
@@ -2930,7 +2954,7 @@ with tab_reportes:
                 else:
                     st.info("Tip: Sube el logo como `logo_cnd.png` para incluirlo en la esquina superior izquierda.")
 
-                if st.button("📄 Generar PDF Oficial CND", type="primary", use_container_width=True):
+                if st.button("📄 Generar PDF Oficial CND", type="primary", width="stretch"):
                     c_pdf = obtener_conexion()
                     try:
                         asegurar_esquema(c_pdf)
@@ -2960,7 +2984,7 @@ with tab_reportes:
                         data=st.session_state["pdf_cnd_bytes"],
                         file_name=st.session_state["pdf_cnd_nombre"],
                         mime="application/pdf",
-                        use_container_width=True,
+                        width="stretch",
                         on_click=limpiar_descarga,
                         args=("pdf_cnd_bytes", "pdf_cnd_nombre"),
                     )
@@ -3022,7 +3046,7 @@ with tab_reportes:
 
         with col_an_btn:
             st.markdown("<br>", unsafe_allow_html=True)
-            if st.button("📄 Generar PDF Anual MER", type="primary", use_container_width=True, key="btn_pdf_anual_mer"):
+            if st.button("📄 Generar PDF Anual MER", type="primary", width="stretch", key="btn_pdf_anual_mer"):
                 c_an = obtener_conexion()
                 try:
                     asegurar_esquema(c_an)
@@ -3049,7 +3073,7 @@ with tab_reportes:
                     data=st.session_state["pdf_anual_bytes"],
                     file_name=st.session_state["pdf_anual_nombre"],
                     mime="application/pdf",
-                    use_container_width=True,
+                    width="stretch",
                     key="dl_pdf_anual_mer",
                     on_click=limpiar_descarga,
                     args=("pdf_anual_bytes", "pdf_anual_nombre"),
@@ -3094,7 +3118,7 @@ with tab_reportes:
             cols_an_num = [c for c in df_anual_show.columns if c != "Fecha"]
             st.dataframe(
                 df_anual_show.style.format({c: _fmt_an_web for c in cols_an_num}),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
@@ -3132,13 +3156,13 @@ with tab_reportes:
         cols_mwh = [c for c in df_tabla_web.columns if "(MWh)" in c]
         st.dataframe(
             df_tabla_web.style.format({c: "{:,.3f}" for c in cols_mwh}),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
         col_cv1, col_cv2 = st.columns([1.2, 2.8])
         with col_cv1:
-            if st.button("📄 Generar PDF Compra y Venta Regional", type="primary", use_container_width=True, key="btn_pdf_compra_venta"):
+            if st.button("📄 Generar PDF Compra y Venta Regional", type="primary", width="stretch", key="btn_pdf_compra_venta"):
                 c_cv = obtener_conexion()
                 try:
                     asegurar_esquema(c_cv)
@@ -3231,7 +3255,7 @@ with tab_reportes:
                             "Precio_ExAnte_USD": "${:,.2f}",
                             "MWh_Predespachados": "{:,.3f}",
                         }),
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                     )
                 else:
@@ -3280,7 +3304,7 @@ with tab_reportes:
                             "Precio_ExAnte_USD": "${:,.2f}",
                             "MWh_Predespachados": "{:,.3f}",
                         }),
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                     )
                 else:
@@ -3357,7 +3381,7 @@ with tab_reportes:
                 formato_cols = {c: "${:,.3f}" for c in cols_moneda}
                 st.dataframe(
                     tabla_horaria.style.format(formato_cols),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
         else:
@@ -3368,7 +3392,7 @@ with tab_reportes:
         st.subheader("📥 Exportar Reporte Ejecutivo a Excel")
         col_btn1, col_btn2 = st.columns([1, 2])
         with col_btn1:
-            if st.button("Generar Archivo Excel (.xlsx)", type="primary", use_container_width=True):
+            if st.button("Generar Archivo Excel (.xlsx)", type="primary", width="stretch"):
                 with st.spinner("Construyendo libro de Excel multi-hoja..."):
                     archivo_xlsx = exportar_reporte_mer(fecha_inicio=f_ini, fecha_fin=f_fin, pais_filtro=pais_cod)
                     bytes_xl = leer_y_borrar_temporal(archivo_xlsx)
@@ -3383,7 +3407,7 @@ with tab_reportes:
                     data=st.session_state["xlsx_bytes"],
                     file_name=st.session_state["xlsx_nombre"],
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True,
+                    width="stretch",
                     on_click=limpiar_descarga,
                     args=("xlsx_bytes", "xlsx_nombre"),
                 )
@@ -3433,7 +3457,7 @@ with tab_catalogo:
         if es_admin:
             edited_nodos = st.data_editor(
                 df_nodos_cat,
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 disabled=["codigo_nodo", "pais"],
                 column_config={
@@ -3472,7 +3496,7 @@ with tab_catalogo:
                 st.success("✅ Catálogo de nodos actualizado correctamente.")
                 st.rerun()
         else:
-            st.dataframe(df_nodos_cat, use_container_width=True, hide_index=True)
+            st.dataframe(df_nodos_cat, width="stretch", hide_index=True)
 
     with subtab_agentes:
         c_cat_a = obtener_conexion()
@@ -3492,7 +3516,7 @@ with tab_catalogo:
         if es_admin:
             edited_agentes = st.data_editor(
                 df_agentes_cat,
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 disabled=["codigo_agente", "pais"],
                 column_config={
@@ -3529,7 +3553,7 @@ with tab_catalogo:
                 st.success("✅ Catálogo de agentes actualizado correctamente.")
                 st.rerun()
         else:
-            st.dataframe(df_agentes_cat, use_container_width=True, hide_index=True)
+            st.dataframe(df_agentes_cat, width="stretch", hide_index=True)
 
     with subtab_nac:
         st.markdown("Agentes nacionales sincronizados automáticamente desde el catálogo del MER (código iniciado con **3**).")
@@ -3559,7 +3583,7 @@ with tab_catalogo:
         if es_admin:
             edited_nac = st.data_editor(
                 df_nac_cat,
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 num_rows="dynamic",
                 column_config={
@@ -3615,7 +3639,7 @@ with tab_catalogo:
                 st.success("✅ Tabla de agentes nacionales actualizada.")
                 st.rerun()
         else:
-            st.dataframe(df_nac_cat, use_container_width=True, hide_index=True)
+            st.dataframe(df_nac_cat, width="stretch", hide_index=True)
 
     with subtab_cf:
         st.markdown("Asigna cada **Código Contrato Firme** (ej. `CF13M0000704`) a su agente nacional titular para evitar declaraciones cruzadas.")
@@ -3648,7 +3672,7 @@ with tab_catalogo:
         if es_admin:
             edited_cf = st.data_editor(
                 df_cf_cat,
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 num_rows="dynamic",
                 column_config={
@@ -3704,7 +3728,7 @@ with tab_catalogo:
                 st.success("✅ Catálogo de contratos firmes actualizado.")
                 st.rerun()
         else:
-            st.dataframe(df_cf_cat, use_container_width=True, hide_index=True)
+            st.dataframe(df_cf_cat, width="stretch", hide_index=True)
 
     with subtab_excel_cat:
         st.markdown("Descarga el catálogo actual a Excel para consulta o edición.")
@@ -3723,12 +3747,12 @@ with tab_catalogo:
                 if len(archivo_cat_up.getvalue()) > MAX_BYTES_DECL:
                     st.error("⛔ El archivo supera el límite de 10 MB.")
                     st.stop()
-                xl_cat = pd.ExcelFile(archivo_cat_up)
+                xl_cat = pd.ExcelFile(archivo_cat_up, engine="openpyxl")
                 c_up_cat = obtener_conexion()
                 asegurar_esquema(c_up_cat)
                 cur = c_up_cat.cursor()
                 if "Nodos" in xl_cat.sheet_names:
-                    df_n_up = pd.read_excel(xl_cat, sheet_name="Nodos").fillna("")
+                    df_n_up = pd.read_excel(xl_cat, sheet_name="Nodos", engine="openpyxl").fillna("")
                     for _, r in df_n_up.iterrows():
                         ejecutar_sql(
                             cur,
@@ -3749,7 +3773,7 @@ with tab_catalogo:
                             ),
                         )
                 if "Agentes" in xl_cat.sheet_names:
-                    df_a_up = pd.read_excel(xl_cat, sheet_name="Agentes").fillna("")
+                    df_a_up = pd.read_excel(xl_cat, sheet_name="Agentes", engine="openpyxl").fillna("")
                     for _, r in df_a_up.iterrows():
                         ejecutar_sql(
                             cur,
@@ -3811,41 +3835,42 @@ if es_admin and tab_ingesta is not None:
                 st.info(f"{len(archivos_validos)} archivo(s) listo(s) para procesar.")
                 if st.button("🚀 Procesar y Guardar en Base de Datos", type="primary"):
                     log_buffer = io.StringIO()
-                    with st.spinner("Leyendo archivos Excel y actualizando base de datos..."):
-                        with tempfile.TemporaryDirectory() as tmpdir:
-                            for fname, raw_z in archivos_validos:
-                                ruta_tmp = os.path.join(tmpdir, os.path.basename(fname))
-                                with open(ruta_tmp, "wb") as f_out:
-                                    f_out.write(raw_z)
+                    barra = st.progress(0, text="Iniciando procesamiento...")
+                    t0 = time.perf_counter()
 
-                            with contextlib.redirect_stdout(log_buffer):
-                                procesar_carpeta(tmpdir)
+                    entradas_xlsx = []
+                    for _fname, raw_z in archivos_validos:
+                        with zipfile.ZipFile(io.BytesIO(raw_z), "r") as zf:
+                            for info in zf.infolist():
+                                if info.filename.lower().endswith(".xlsx") and not info.filename.startswith("__MACOSX"):
+                                    nombre_interno = os.path.basename(info.filename)
+                                    ts_eor = obtener_timestamp_real_eor(info, nombre_interno)
+                                    entradas_xlsx.append((nombre_interno, zf.read(info.filename), ts_eor))
 
-                                c_red = obtener_conexion()
-                                try:
-                                    asegurar_esquema(c_red)
-                                    asegurar_tablas_potencia(c_red)
-                                    res_red = sincronizar_reducciones_desde_zip_o_carpeta(c_red, tmpdir)
-                                    print(f"[REDUCCIONES] Sincronizadas: {res_red}")
-                                except Exception:
-                                    try:
-                                        c_red.rollback()
-                                    except Exception:
-                                        pass
-                                    print("[ERROR REDUCCIONES] No fue posible sincronizar reducciones.")
-                                finally:
-                                    c_red.close()
+                    total_xl = max(len(entradas_xlsx), 1)
+                    c_ing = obtener_conexion()
+                    try:
+                        asegurar_esquema(c_ing)
+                        inicializar_bd(c_ing)
+                        asegurar_tablas_potencia(c_ing)
+                        with contextlib.redirect_stdout(log_buffer):
+                            if not entradas_xlsx:
+                                print("[AVISO] Los ZIP seleccionados no contienen archivos .xlsx")
+                            for idx_xl, (nom_xl, bytes_xl, ts_eor) in enumerate(entradas_xlsx, start=1):
+                                barra.progress(
+                                    min(0.85, idx_xl / total_xl * 0.85),
+                                    text=f"Procesando ({idx_xl}/{len(entradas_xlsx)}): {nom_xl}...",
+                                )
+                                procesar_excel_en_memoria(c_ing, nom_xl, bytes_xl, ts_eor)
 
-                        c_sync = obtener_conexion()
-                        try:
-                            try:
-                                c_sync.rollback()
-                            except Exception:
-                                pass
-                            inicializar_y_sincronizar_catalogo(c_sync)
-                        finally:
-                            c_sync.close()
+                            barra.progress(0.90, text="Sincronizando catálogo de nodos y agentes...")
+                            inicializar_y_sincronizar_catalogo(c_ing)
+                            elapsed = time.perf_counter() - t0
+                            print(f"[TIEMPO TOTAL] {elapsed:.2f} s")
+                    finally:
+                        c_ing.close()
 
+                    barra.progress(1.0, text="¡Completado!")
                     st.cache_data.clear()
                     st.session_state["ultimo_log_ingesta"] = log_buffer.getvalue().strip()
                     st.session_state["uploader_zip_key"] += 1
@@ -3898,9 +3923,9 @@ if tab_auditoria is not None:
         st.subheader("Estado Actual de la Base de Datos Histórica")
         if tiene_datos:
             df_resumen_dias, df_detalle = cargar_auditoria_cache()
-            st.dataframe(df_resumen_dias, use_container_width=True, hide_index=True)
+            st.dataframe(df_resumen_dias, width="stretch", hide_index=True)
 
             st.markdown("#### Detalle de Archivos Oficiales Vigentes")
-            st.dataframe(df_detalle, use_container_width=True, hide_index=True)
+            st.dataframe(df_detalle, width="stretch", hide_index=True)
         else:
             st.info("No hay archivos registrados en la auditoría todavía.")
