@@ -55,7 +55,6 @@ def es_postgres(conn) -> bool:
         return bool(_obtener_dsn_pg())
     raw = getattr(conn, "_conn", conn)
     mod = (type(raw).__module__ or "").lower()
-    name = (type(raw).__name__ or "").lower()
     if "psycopg2" in mod or "postgres" in mod or "pg" in mod:
         return True
     if hasattr(raw, "get_dsn_parameters") or hasattr(raw, "info"):
@@ -89,61 +88,165 @@ def _obtener_pool_cacheado(dsn: str):
     return _crear_pool_pg(dsn)
 
 
-class _ConexionPooledProxy:
-    """Devuelve la conexión al pool en close() sin cerrar el socket físico cada vez."""
+def _es_error_conexion_cerrada(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        isinstance(exc, psycopg2.InterfaceError if psycopg2 is not None else Exception)
+        or "connection already closed" in msg
+        or "closed the connection" in msg
+        or "server closed the connection unexpectedly" in msg
+        or "terminating connection" in msg
+    )
 
-    def __init__(self, pool_obj, raw_conn, esquema: str):
+
+class _ConexionPooledProxy:
+    """Devuelve la conexión al pool en close() y repara conexiones cerradas de forma transparente."""
+
+    def __init__(self, pool_obj, raw_conn, esquema: str, dsn: str = ""):
         self._pool = pool_obj
         self._conn = raw_conn
         self._esquema = esquema
+        self._dsn = dsn or _obtener_dsn_pg()
         self._closed = False
         self._search_path_set = False
 
-    def asegurar_search_path(self):
-        if self._search_path_set:
-            return
-        cur = self._conn.cursor()
+    def _reemplazar_conexion_rota(self):
+        old = self._conn
         try:
-            cur.execute(f'SET search_path TO "{self._esquema}", public;')
-            self._conn.commit()
-            self._search_path_set = True
+            if old is not None and self._pool is not None:
+                try:
+                    self._pool.putconn(old, close=True)
+                except Exception:
+                    try:
+                        old.close()
+                    except Exception:
+                        pass
         except Exception:
+            pass
+
+        nueva = None
+        if self._pool is not None:
             try:
-                self._conn.rollback()
+                cand = self._pool.getconn()
+                if cand is not None and not getattr(cand, "closed", False):
+                    nueva = cand
+                elif cand is not None:
+                    try:
+                        self._pool.putconn(cand, close=True)
+                    except Exception:
+                        pass
             except Exception:
-                pass
-        finally:
-            cur.close()
+                nueva = None
 
-    def cursor(self, *args, **kwargs):
-        return self._conn.cursor(*args, **kwargs)
+        if nueva is None and self._dsn and psycopg2 is not None:
+            nueva = psycopg2.connect(self._dsn, sslmode="require")
 
-    def commit(self):
-        return self._conn.commit()
+        if nueva is None:
+            raise RuntimeError("No fue posible restablecer la conexión con PostgreSQL/Supabase.")
 
-    def rollback(self):
-        return self._conn.rollback()
+        self._conn = nueva
+        self._closed = False
+        self._search_path_set = False
 
-    def close(self):
-        if self._closed:
+    def _asegurar_conexion_viva(self):
+        if self._conn is None or getattr(self._conn, "closed", False):
+            self._reemplazar_conexion_rota()
             return
-        self._closed = True
         try:
-            if self._conn.closed:
-                self._pool.putconn(self._conn, close=True)
+            if getattr(self._conn, "info", None) is not None and self._conn.info.status == psycopg2.extensions.STATUS_READY:
+                pass
+        except Exception:
+            self._reemplazar_conexion_rota()
+
+    def asegurar_search_path(self, forzar: bool = False):
+        self._asegurar_conexion_viva()
+        if self._search_path_set and not forzar:
+            return
+        try:
+            cur = self._conn.cursor()
+            try:
+                cur.execute(f'SET search_path TO "{self._esquema}", public;')
+                self._conn.commit()
+                self._search_path_set = True
+            finally:
+                cur.close()
+        except Exception as exc:
+            if _es_error_conexion_cerrada(exc):
+                self._reemplazar_conexion_rota()
+                cur = self._conn.cursor()
+                try:
+                    cur.execute(f'SET search_path TO "{self._esquema}", public;')
+                    self._conn.commit()
+                    self._search_path_set = True
+                finally:
+                    cur.close()
             else:
                 try:
                     self._conn.rollback()
                 except Exception:
                     pass
-                self._pool.putconn(self._conn)
+
+    def cursor(self, *args, **kwargs):
+        self._asegurar_conexion_viva()
+        try:
+            return self._conn.cursor(*args, **kwargs)
+        except Exception as exc:
+            if _es_error_conexion_cerrada(exc):
+                self._reemplazar_conexion_rota()
+                self.asegurar_search_path(forzar=True)
+                return self._conn.cursor(*args, **kwargs)
+            raise
+
+    def commit(self):
+        if self._conn is None or getattr(self._conn, "closed", False):
+            return
+        try:
+            return self._conn.commit()
+        except Exception as exc:
+            if _es_error_conexion_cerrada(exc):
+                self._reemplazar_conexion_rota()
+                return
+            raise
+
+    def rollback(self):
+        if self._conn is None or getattr(self._conn, "closed", False):
+            return
+        try:
+            return self._conn.rollback()
+        except Exception as exc:
+            if _es_error_conexion_cerrada(exc):
+                self._reemplazar_conexion_rota()
+                return
+            raise
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        raw = self._conn
+        if raw is None:
+            return
+        try:
+            if getattr(raw, "closed", False):
+                if self._pool is not None:
+                    self._pool.putconn(raw, close=True)
+            else:
+                try:
+                    raw.rollback()
+                except Exception:
+                    pass
+                if self._pool is not None:
+                    self._pool.putconn(raw)
+                else:
+                    raw.close()
         except Exception:
             try:
-                self._conn.close()
+                raw.close()
             except Exception:
                 pass
 
     def __getattr__(self, name):
+        self._asegurar_conexion_viva()
         return getattr(self._conn, name)
 
 
@@ -152,9 +255,14 @@ def obtener_conexion():
     if dsn:
         pool_obj = _obtener_pool_cacheado(dsn)
         raw_conn = pool_obj.getconn()
-        if raw_conn.closed:
+        if raw_conn is None or getattr(raw_conn, "closed", False):
+            if raw_conn is not None:
+                try:
+                    pool_obj.putconn(raw_conn, close=True)
+                except Exception:
+                    pass
             raw_conn = pool_obj.getconn()
-        proxy = _ConexionPooledProxy(pool_obj, raw_conn, ESQUEMA_PG)
+        proxy = _ConexionPooledProxy(pool_obj, raw_conn, ESQUEMA_PG, dsn=dsn)
         proxy.asegurar_search_path()
         return proxy
 
@@ -346,6 +454,8 @@ def inicializar_esquema_completo(conn, forzar: bool = False):
                     punto_medida_contraparte TEXT DEFAULT ''
                 );
                 """,
+                f'ALTER TABLE IF EXISTS "{ESQUEMA_PG}".dim_precios_ofertas_horarios ADD COLUMN IF NOT EXISTS codigo_nodo TEXT;',
+                f'ALTER TABLE IF EXISTS "{ESQUEMA_PG}".fact_precios_exante ADD COLUMN IF NOT EXISTS codigo_nodo TEXT;',
                 f'CREATE INDEX IF NOT EXISTS idx_dim_archivos_fecha ON "{ESQUEMA_PG}".dim_archivos_cargados (fecha_operacion);',
                 f'CREATE INDEX IF NOT EXISTS idx_ofertas_fecha_nodo ON "{ESQUEMA_PG}".dim_precios_ofertas_horarios (fecha_operacion, codigo_nodo);',
                 f'CREATE INDEX IF NOT EXISTS idx_exante_fecha_nodo ON "{ESQUEMA_PG}".fact_precios_exante (fecha_operacion, codigo_nodo);',
