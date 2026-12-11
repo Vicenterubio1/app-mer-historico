@@ -53,8 +53,10 @@ def _obtener_dsn_pg():
 def es_postgres(conn) -> bool:
     if conn is None:
         return False
-    mod = type(conn).__module__ or ""
-    return "psycopg2" in mod or "postgres" in mod
+    raw = getattr(conn, "_conn", conn)
+    mod = (type(raw).__module__ or "").lower()
+    name = (type(raw).__name__ or "").lower()
+    return "psycopg2" in mod or "postgres" in mod or "pg" in mod or "pgconnection" in name
 
 
 def _convertir_placeholders(sql: str, a_pg: bool) -> str:
