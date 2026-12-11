@@ -92,10 +92,28 @@ def _obtener_pool_cacheado(dsn: str):
 class _ConexionPooledProxy:
     """Devuelve la conexión al pool en close() sin cerrar el socket físico cada vez."""
 
-    def __init__(self, pool_obj, raw_conn):
+    def __init__(self, pool_obj, raw_conn, esquema: str):
         self._pool = pool_obj
         self._conn = raw_conn
+        self._esquema = esquema
         self._closed = False
+        self._search_path_set = False
+
+    def asegurar_search_path(self):
+        if self._search_path_set:
+            return
+        cur = self._conn.cursor()
+        try:
+            cur.execute(f'SET search_path TO "{self._esquema}", public;')
+            self._conn.commit()
+            self._search_path_set = True
+        except Exception:
+            try:
+                self._conn.rollback()
+            except Exception:
+                pass
+        finally:
+            cur.close()
 
     def cursor(self, *args, **kwargs):
         return self._conn.cursor(*args, **kwargs)
@@ -134,19 +152,11 @@ def obtener_conexion():
     if dsn:
         pool_obj = _obtener_pool_cacheado(dsn)
         raw_conn = pool_obj.getconn()
-        try:
-            if raw_conn.closed:
-                raw_conn = pool_obj.getconn()
-            cur = raw_conn.cursor()
-            cur.execute(f'SET search_path TO "{ESQUEMA_PG}", public;')
-            cur.close()
-            raw_conn.commit()
-        except Exception:
-            try:
-                raw_conn.rollback()
-            except Exception:
-                pass
-        return _ConexionPooledProxy(pool_obj, raw_conn)
+        if raw_conn.closed:
+            raw_conn = pool_obj.getconn()
+        proxy = _ConexionPooledProxy(pool_obj, raw_conn, ESQUEMA_PG)
+        proxy.asegurar_search_path()
+        return proxy
 
     conn = sqlite3.connect(RUTA_SQLITE_DEFAULT, timeout=30.0, check_same_thread=False)
     conn.execute("PRAGMA journal_mode=WAL;")
@@ -182,28 +192,27 @@ def ejecutar_sql(cur_o_conn, sql: str, params=None):
 def ejecutar_consulta_df(sql: str, conn, params=None) -> pd.DataFrame:
     a_pg = es_postgres(conn)
     query = _convertir_placeholders(sql, a_pg)
+    cur = conn.cursor()
     try:
-        return pd.read_sql_query(query, conn, params=params)
+        if params:
+            cur.execute(query, params)
+        else:
+            cur.execute(query)
+        cols = [desc[0] for desc in cur.description] if cur.description else []
+        rows = cur.fetchall()
+        return pd.DataFrame(rows, columns=cols)
     except Exception:
         if a_pg:
             try:
                 conn.rollback()
             except Exception:
                 pass
-        cur = conn.cursor()
-        try:
-            if params:
-                cur.execute(query, params)
-            else:
-                cur.execute(query)
-            cols = [desc[0] for desc in cur.description] if cur.description else []
-            rows = cur.fetchall()
-            return pd.DataFrame(rows, columns=cols)
-        finally:
-            cur.close()
+        raise
+    finally:
+        cur.close()
 
 
-def insertar_lote(conn, tabla: str, columnas: list, filas: list, page_size: int = 1000, on_conflict_do_nothing: bool = False):
+def insertar_lote(conn, tabla: str, columnas: list, filas: list, page_size: int = 2000, on_conflict_do_nothing: bool = False):
     if not filas:
         return 0
     a_pg = es_postgres(conn)
@@ -213,7 +222,10 @@ def insertar_lote(conn, tabla: str, columnas: list, filas: list, page_size: int 
     cur = conn.cursor()
     try:
         if a_pg and execute_values is not None:
-            cur.execute(f'SET search_path TO "{ESQUEMA_PG}", public;')
+            if hasattr(conn, "asegurar_search_path"):
+                conn.asegurar_search_path()
+            else:
+                cur.execute(f'SET search_path TO "{ESQUEMA_PG}", public;')
             conflict_sql = " ON CONFLICT DO NOTHING" if on_conflict_do_nothing else ""
             template = "(" + ", ".join(["%s"] * len(columnas)) + ")"
             query = f"INSERT INTO {tabla_cal} ({cols_sql}) VALUES %s{conflict_sql}"
@@ -334,6 +346,11 @@ def inicializar_esquema_completo(conn, forzar: bool = False):
                     punto_medida_contraparte TEXT DEFAULT ''
                 );
                 """,
+                f'CREATE INDEX IF NOT EXISTS idx_dim_archivos_fecha ON "{ESQUEMA_PG}".dim_archivos_cargados (fecha_operacion);',
+                f'CREATE INDEX IF NOT EXISTS idx_ofertas_fecha_nodo ON "{ESQUEMA_PG}".dim_precios_ofertas_horarios (fecha_operacion, codigo_nodo);',
+                f'CREATE INDEX IF NOT EXISTS idx_exante_fecha_nodo ON "{ESQUEMA_PG}".fact_precios_exante (fecha_operacion, codigo_nodo);',
+                f'CREATE INDEX IF NOT EXISTS idx_top_fecha_agente ON "{ESQUEMA_PG}".fact_oportunidad_top (fecha_operacion, codigo_agente);',
+                f'CREATE INDEX IF NOT EXISTS idx_tcp_fecha_agente ON "{ESQUEMA_PG}".fact_contratos_tcp (fecha_operacion, codigo_agente);',
             ]
             for stmt in ddl_pg:
                 try:
@@ -425,6 +442,11 @@ def inicializar_esquema_completo(conn, forzar: bool = False):
                     punto_medida_contraparte TEXT DEFAULT ''
                 );
                 """,
+                "CREATE INDEX IF NOT EXISTS idx_dim_archivos_fecha ON dim_archivos_cargados (fecha_operacion);",
+                "CREATE INDEX IF NOT EXISTS idx_ofertas_fecha_nodo ON dim_precios_ofertas_horarios (fecha_operacion, codigo_nodo);",
+                "CREATE INDEX IF NOT EXISTS idx_exante_fecha_nodo ON fact_precios_exante (fecha_operacion, codigo_nodo);",
+                "CREATE INDEX IF NOT EXISTS idx_top_fecha_agente ON fact_oportunidad_top (fecha_operacion, codigo_agente);",
+                "CREATE INDEX IF NOT EXISTS idx_tcp_fecha_agente ON fact_contratos_tcp (fecha_operacion, codigo_agente);",
             ]
             for stmt in ddl_sqlite:
                 cur.execute(stmt)
